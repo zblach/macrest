@@ -107,21 +107,18 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var extraTags: [String]
     /// Override for how long without a matching snapshot counts as overdue; derived from the schedule if nil.
     public var expectedWithinHours: Double?
-    /// Hold an idle-sleep assertion while this plan's backup runs (lid close still sleeps the Mac).
-    public var keepAwake: Bool
 
     public init(id: String = "", repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
                 enabled: Bool = true, restoreOnly: Bool = false, extraTags: [String] = [],
-                expectedWithinHours: Double? = nil, keepAwake: Bool = true) {
+                expectedWithinHours: Double? = nil) {
         self.id = id; self.repo = repo; self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
         self.schedule = schedule; self.retention = retention; self.enabled = enabled
         self.restoreOnly = restoreOnly; self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
-        self.keepAwake = keepAwake
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, keepAwake
+        case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours
     }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -136,7 +133,6 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         restoreOnly = try c.decodeIfPresent(Bool.self, forKey: .restoreOnly) ?? false
         extraTags = try c.decodeIfPresent([String].self, forKey: .extraTags) ?? []
         expectedWithinHours = try c.decodeIfPresent(Double.self, forKey: .expectedWithinHours)
-        keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? true
     }
 
     /// Same tag convention as Backrest, so snapshots stay interchangeable.

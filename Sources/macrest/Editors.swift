@@ -198,11 +198,7 @@ struct PlanEditor: View {
                 Section {
                     TextField("Name", text: $plan.id).disabled(!isNew)
                     if let p = idProblem { Text(p).font(.caption).foregroundStyle(.red) }
-                    if !restoreOnly {
-                        Toggle("Enabled", isOn: $plan.enabled)
-                        Toggle("Keep Mac awake while backing up", isOn: $plan.keepAwake)
-                            .help("Prevents idle sleep during a run. Closing the lid still sleeps the Mac.")
-                    }
+                    if !restoreOnly { Toggle("Enabled", isOn: $plan.enabled) }
                 }
                 if !restoreOnly {
                     Section("Back up (one path per line)") {

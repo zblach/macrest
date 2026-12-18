@@ -74,10 +74,8 @@ public final class BackupRunner {
 
         // Idle sleep mid-run would stall restic and end the run as interrupted. Released when the run ends
         // or the process dies; it does not stop a lid-close sleep.
-        let awake = plan?.keepAwake != false
-            ? ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "macrest backup \(planID)")
-            : nil
-        defer { if let a = awake { ProcessInfo.processInfo.endActivity(a) } }
+        let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "macrest backup \(planID)")
+        defer { ProcessInfo.processInfo.endActivity(awake) }
         let host = HostIdentity.current()
 
         var detail = ""

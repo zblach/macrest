@@ -201,7 +201,7 @@ is already the short form, else a random `mac-xxxxxx`) and keeps it in `identity
 `--host <name>`; freshness and the Snapshots filter match `name` plus `knownHosts` (the pre-pin machine hostname, and
 every earlier name after a rename in Settings). Forget runs with `--host` for each of those and `--group-by tags`, so
 hostname history and paths edits stay one retention group. Nothing resolves this name; it is only snapshot metadata.
-Also from the same review: a per-plan "keep Mac awake" idle-sleep assertion during runs (on by default); agents are
+Also from the same review: every run holds an idle-sleep assertion until it ends (no setting; lid close still sleeps); agents are
 only synced from an app in /Applications or ~/Applications (never a translocated or build copy); sync defers an
 agent reload while that plan's backup holds its run lock, because `bootout` would kill it.
 
