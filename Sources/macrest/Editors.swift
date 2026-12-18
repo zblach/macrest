@@ -415,8 +415,10 @@ struct ScheduleEditor: View {
             Stepper("Day of month: \(schedule.day)", value: $schedule.day, in: 1...28)
             DatePicker("Time", selection: time, displayedComponents: .hourAndMinute)
         case .interval:
-            Stepper("Every \(schedule.intervalHours) hour\(schedule.intervalHours == 1 ? "" : "s")",
-                    value: $schedule.intervalHours, in: 1...168)
+            Picker("Every", selection: $schedule.intervalHours) {
+                ForEach(Schedule.intervalChoices, id: \.self) { Text("\($0) hours").tag($0) }
+            }
+            DatePicker("Starting at", selection: time, displayedComponents: .hourAndMinute)
         }
         Text(schedule.isValid ? detail : "Pick at least one day").font(.caption).foregroundStyle(.secondary)
     }

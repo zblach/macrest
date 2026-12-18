@@ -138,9 +138,7 @@ final class AppState: ObservableObject {
 
     func nextRun(for plan: Plan) -> Date? {
         guard plan.enabled, !plan.restoreOnly else { return nil }
-        let anchor = plan.schedule.kind == .interval
-            ? (history.first { $0.planID == plan.id }?.start ?? Date()) : Date()
-        return plan.schedule.next(after: anchor)
+        return plan.schedule.next(after: Date())
     }
 
     // MARK: health

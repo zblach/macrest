@@ -22,13 +22,7 @@ public enum LaunchAgent {
             "AssociatedBundleIdentifiers": [bundleID],
             "StandardErrorPath": AppPaths.logs.appendingPathComponent("\(plan.id).log").path,
         ]
-        if plan.enabled {
-            if let s = plan.schedule.startInterval {
-                d["StartInterval"] = s
-            } else {
-                d["StartCalendarInterval"] = plan.schedule.calendarIntervals
-            }
-        }
+        if plan.enabled { d["StartCalendarInterval"] = plan.schedule.calendarIntervals }
         return d
     }
 

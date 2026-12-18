@@ -1,6 +1,8 @@
 import Foundation
 
-/// A schedule that maps 1:1 onto launchd's StartCalendarInterval / StartInterval.
+/// A schedule that maps 1:1 onto launchd's StartCalendarInterval. Every kind, "Every N hours" included, is a set of
+/// wall-clock slots: launchd documents that calendar slots missed in sleep fire once on wake, and the cadence stays
+/// pinned to the clock. StartInterval documents neither (its timer is believed to pause in sleep, so the cadence drifts).
 public struct Schedule: Codable, Equatable, Hashable {
     public enum Kind: String, Codable, CaseIterable, Identifiable {
         case hourly, daily, monthly, interval
@@ -35,9 +37,13 @@ public struct Schedule: Codable, Equatable, Hashable {
         self.weekdays = weekdays; self.day = day; self.intervalHours = intervalHours
     }
 
+    /// Divisors of 24, so slots fall at the same clock times every day.
+    public static let intervalChoices = [2, 3, 4, 6, 8, 12]
+
     public var isValid: Bool {
         (0..<60).contains(minute) && (0..<24).contains(hour) && (1...28).contains(day)
-            && intervalHours >= 1 && (kind != .daily || !weekdays.isEmpty)
+            && (kind != .interval || Self.intervalChoices.contains(intervalHours))
+            && (kind != .daily || !weekdays.isEmpty)
     }
 
     /// Hourly jobs run at a fixed minute within ±8 of the hour, chosen once per plan, so machines
@@ -49,7 +55,7 @@ public struct Schedule: Codable, Equatable, Hashable {
         switch kind {
         case .hourly: return 3600
         case .daily: return 24 * 3600
-        case .interval: return Double(max(1, intervalHours)) * 3600
+        case .interval: return Double(intervalHours) * 3600
         case .monthly: return nil
         }
     }
@@ -64,16 +70,14 @@ public struct Schedule: Codable, Equatable, Hashable {
             return runsEveryDay ? [["Hour": hour, "Minute": minute]]
                 : weekdays.sorted().map { ["Weekday": $0, "Hour": hour, "Minute": minute] }
         case .monthly: return [["Day": day, "Hour": hour, "Minute": minute]]
-        case .interval: return []
+        case .interval:
+            let n = max(1, intervalHours)
+            return stride(from: hour % n, to: 24, by: n).map { ["Hour": $0, "Minute": minute] }
         }
     }
 
-    /// Seconds for launchd's StartInterval (only for `.interval`).
-    public var startInterval: Int? { kind == .interval ? max(1, intervalHours) * 3600 : nil }
-
     /// Next fire time after `date` (for display; launchd is the source of truth).
     public func next(after date: Date, calendar: Calendar = .current) -> Date? {
-        if let s = startInterval { return date.addingTimeInterval(Double(s)) }
         return calendarIntervals.compactMap { d -> Date? in
             var c = DateComponents()
             if let v = d["Minute"] { c.minute = v }
@@ -94,7 +98,7 @@ public struct Schedule: Codable, Equatable, Hashable {
             if runsEveryDay { return "Every day at \(t)" }
             return weekdays.sorted().map { Self.dayNames[$0 % 7] }.joined(separator: ", ") + " at \(t)"
         case .monthly: return "Monthly on day \(day) at \(t)"
-        case .interval: return "Every \(intervalHours) hour\(intervalHours == 1 ? "" : "s")"
+        case .interval: return "Every \(intervalHours) hours from \(t)"
         }
     }
 }
@@ -111,7 +115,7 @@ extension Schedule {
             let gaps = zip(days, Array(days.dropFirst()) + [days[0] + 7]).map { $1 - $0 }
             return Double(gaps.max() ?? 1) * 24 + 2
         case .monthly: return 32 * 24
-        case .interval: return Double(max(1, intervalHours)) * 2 + 1
+        case .interval: return Double(intervalHours) * 2 + 1
         }
     }
 }

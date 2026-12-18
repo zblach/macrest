@@ -44,7 +44,9 @@ adopted snapshots (forget is scoped to `plan:<id>` and this install's hosts, gro
 
 ## 8. Schedules are few and named
 Hourly (a stable random minute within +-8 of the hour, hidden from the UI, to avoid thundering herds), Daily with
-chosen weekdays (replaces "weekly"), Monthly, Every N hours. Legacy `weekly` decodes as daily.
+chosen weekdays (replaces "weekly"), Monthly, Every N hours (N divides 24, from a start time). All are
+StartCalendarInterval slots; StartInterval is not used, because it has no wall-clock slot to catch up after sleep.
+Default time 03:30, outside DST transition hours. Legacy `weekly` decodes as daily.
 Retention is a strategy first (keep everything / recent 30 / balanced / Time Machine style), custom counts only on request.
 Exclusions are either inline patterns or exclude files, never both.
 

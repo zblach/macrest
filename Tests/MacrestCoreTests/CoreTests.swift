@@ -29,8 +29,8 @@ struct CoreTests {
     @Test func hourlyAndInterval() {
         #expect(Schedule(kind: .hourly, minute: 15).next(after: date(2026, 1, 1, 10, 20), calendar: cal) == date(2026, 1, 1, 11, 15))
         let i = Schedule(kind: .interval, intervalHours: 6)
-        #expect(i.startInterval == 21600)
-        #expect(i.calendarIntervals.isEmpty)
+        #expect(i.calendarIntervals.map { $0["Hour"]! } == [3, 9, 15, 21])
+        #expect(i.calendarIntervals.count == 4)
     }
 
     @Test func validity() {
