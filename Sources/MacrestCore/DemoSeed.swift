@@ -1,0 +1,165 @@
+import Foundation
+
+/// Sample data for exercising the UI without real backups: a config with a few plans and a history full of
+/// healthy, failed, retried, flaky, skipped, partial, long-running and interrupted runs.
+///
+///     macrest-run seed-demo /tmp/macrest-demo
+///     MACREST_HOME=/tmp/macrest-demo /Applications/macrest.app/Contents/MacOS/macrest
+///
+/// Every name here (plans, hosts, repos, Keychain items) is deliberately fake and must never mirror a real one.
+/// With MACREST_HOME set the app never touches launchd, so demo plans cannot disturb real schedules.
+/// Retries are simulated here as consecutive runs whose message starts "Attempt n of m"; the real retry
+/// mechanism is not built yet, so this is a UI fixture, not a spec.
+public enum DemoSeed {
+    /// - Parameter liveRun: also fake an in-progress backup by spawning a detached `sleep` as the "runner"
+    ///   (so the app sees a live pid). Off for selfcheck, which must not leak processes.
+    public static func write(to dir: String, liveRun: Bool = true) {
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        setenv("MACREST_HOME", dir, 1)
+        for ext in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: dir + "/history.sqlite" + ext) }
+
+        let kc = { (s: String) in SecretSource.keychain(service: s, account: "restic") }
+        let b2 = Repo(uri: "b2:demo-bucket:sample", password: kc("demo-cloud-pass"),
+                      env: ["B2_ACCOUNT_ID": kc("demo-cloud-keyid"), "B2_ACCOUNT_KEY": kc("demo-cloud-key")])
+        let ssd = Repo(uri: "/Volumes/DEMO-USB/restic", password: kc("demo-usb-pass"))
+        // Looks 1Password-backed, but points at a stub `op` inside the demo dir that prints a dummy value,
+        // so the demo can never invoke the real `op` CLI or prompt 1Password.
+        let bin = dir + "/bin"
+        try? FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+        let stub = bin + "/op"
+        try? "#!/bin/sh\n# macrest demo stub: stands in for the 1Password CLI\necho demo-not-a-real-secret\n".write(toFile: stub, atomically: true, encoding: .utf8)
+        chmod(stub, 0o755)
+        let nas = Repo(uri: "sftp:demo-nas:/tank/demo-restic", password: .command("\(stub) read op://Demo/demo-restic/password"))
+        // Real local restic repositories, created by scripts/demo-repos.sh with a password file, so the Snapshots tab
+        // and the browser have genuine data. (The cloud/usb/nas plans stay unreachable on purpose: they are the failure demos.)
+        let pw = SecretSource.file(dir + "/password")
+        let docs = Repo(uri: dir + "/repos/notes", password: pw)
+        let archive = Repo(uri: dir + "/repos/archive", password: pw)
+
+        let sched = Plan(id: "demo-scheduled", repo: Repo(uri: dir + "/repos/scheduled", password: pw), paths: ["/tmp/demo-src/projects"],
+                         schedule: Schedule(kind: .daily, hour: 3, minute: 30, weekdays: [1, 3, 5]))
+        let running = Plan(id: "demo-running", repo: Repo(uri: dir + "/repos/running", password: pw), paths: ["/tmp/demo-src/media"],
+                           schedule: Schedule(kind: .daily, hour: 1, minute: 0))
+
+        var cfg = Config()
+        cfg.plans = [
+            Plan(id: "demo-cloud", repo: b2, paths: ["/tmp/demo-src"], excludeFiles: ["~/demo-excludes"],
+                 schedule: Schedule(kind: .daily, hour: 10, minute: 17), extraTags: ["demo"]),
+            Plan(id: "demo-usb", repo: ssd, paths: ["/tmp/demo-src"], excludeFiles: ["~/demo-excludes"],
+                 schedule: Schedule(kind: .interval, intervalHours: 6), retention: Retention(keepLast: 30, keepDaily: nil, keepWeekly: nil, keepMonthly: nil)),
+            Plan(id: "demo-nas", repo: nas, paths: ["/tmp/demo-src/pictures"], schedule: Schedule(kind: .hourly, minute: 3)),
+            Plan(id: "demo-notes", repo: docs, paths: ["/tmp/demo-src/notes"], schedule: Schedule(kind: .daily, hour: 2, minute: 0)),
+            sched,
+            running,
+            Plan(id: "demo-archive", repo: archive, enabled: false, restoreOnly: true),
+        ]
+        ConfigStore.save(cfg)
+        History.ensureExists()
+
+        let now = Date()
+        func run(_ plan: Plan, _ ago: TimeInterval, dur: TimeInterval, _ status: OperationRecord.Status,
+                 _ msg: String, stderr: String = "") {
+            var r = OperationRecord(kind: .backup, planID: plan.id, repoID: plan.repo.key, title: plan.id)
+            r.start = now.addingTimeInterval(-ago)
+            r.end = r.start.addingTimeInterval(dur)
+            r.status = status
+            r.message = msg
+            let f = ISO8601DateFormatter()
+            var log = "macrest backup · plan \(plan.id)\nstarted: \(f.string(from: r.start))\nended:   \(f.string(from: r.end!))\nstatus:  \(status.rawValue)\n\n\(msg)\n"
+            if !stderr.isEmpty { log += "\n--- restic stderr ---\n\(stderr)\n" }
+            History.append(r, log: log)
+        }
+        let day = 86400.0, hour = 3600.0, min = 60.0
+        func added(_ i: Int) -> String {
+            let mb = 40 + (i * 37) % 400
+            return "\(mb).\(i % 10) MiB added · \(10 + i % 40) new, \(i % 17) changed"
+        }
+        let dnsFail = "Fatal: unable to open repository at b2:demo-bucket:sample: dial tcp: lookup api.backblazeb2.com: no such host"
+        let plans = cfg.plans
+
+        // demo-cloud: mostly fine, with network flakes that recover on retry, a partial run, a cancel,
+        // and a currently failing streak (so the status card is red).
+        let l = plans[0]
+        for d in stride(from: 21, through: 1, by: -1) {
+            let base = Double(d) * day + 4 * hour
+            switch d {
+            case 17, 10, 3:
+                run(l, base, dur: 12, .failed, dnsFail, stderr: dnsFail + "\nretrying in 10m")
+                run(l, base - 10 * min, dur: 11, .failed, "Attempt 2 of 3 · " + dnsFail, stderr: dnsFail)
+                run(l, base - 30 * min, dur: 4 * min, .success, "Attempt 3 of 3 · " + added(d))
+            case 13:
+                run(l, base, dur: 5 * min, .success, added(d) + " · some files unreadable",
+                    stderr: "error: open /Users/demo/Library/Sample/Data: operation not permitted\nwarning: at least one source file could not be read")
+            case 8:
+                run(l, base, dur: 40, .cancelled, "Cancelled")
+            default:
+                run(l, base, dur: Double(180 + (d * 23) % 180), .success, added(d))
+            }
+        }
+        let locked = "Fatal: unable to create lock in backend: repository is already locked exclusively by PID 4123 on demo-host by demo-user"
+        run(l, 45 * min, dur: 9, .failed, locked, stderr: locked)
+        run(l, 35 * min, dur: 9, .failed, "Attempt 2 of 3 · " + locked, stderr: locked)
+
+        // demo-usb: runs every 6 h; the drive is unplugged for two days (quiet skips); a prune that fails.
+        let s = plans[1]
+        for i in stride(from: 20, through: 0, by: -1) {
+            let ago = Double(i) * 6 * hour + 20 * min
+            if (8...15).contains(i) {
+                run(s, ago, dur: 0, .cancelled, "Skipped: /Volumes/DEMO-USB is not mounted")
+            } else if i == 4 {
+                run(s, ago, dur: 41, .success, added(i) + " · prune failed: unable to create lock in backend: repository is already locked")
+            } else {
+                run(s, ago, dur: Double(20 + (i * 7) % 40), .success, added(i))
+            }
+        }
+
+        // demo-nas: hourly; an SSH outage; one run that outlasts its hour; one interrupted run; healthy now.
+        let p = plans[2]
+        let ssh = "Fatal: unable to open repository at sftp:demo-nas:/tank/demo-restic: ssh: connect to host demo-nas port 22: Connection refused"
+        for i in stride(from: 47, through: 0, by: -1) {
+            let ago = Double(i) * hour + 7 * min
+            switch i {
+            case 30, 29, 28: run(p, ago, dur: 3, .failed, ssh, stderr: ssh)
+            case 20: run(p, ago, dur: 72 * min, .success, "4.1 GiB added · 812 new, 3 changed")
+            case 12: run(p, ago, dur: 0, .failed, "Interrupted (process exited)")
+            default: run(p, ago, dur: Double(90 + (i * 11) % 150), .success, added(i))
+            }
+        }
+
+        // demo-notes: boring and healthy.
+        let dd = plans[3]
+        // offsets match the snapshots made by scripts/demo-repos.sh (latest ~3 h ago, so the plan reads as fresh)
+        for d in stride(from: 13, through: 0, by: -1) { run(dd, Double(d) * day + 3 * hour, dur: 14, .success, added(d)) }
+
+        // demo-scheduled: enabled, never run -> the blue "Scheduled" card with its next run time (no history rows).
+
+        // demo-running: a few healthy nights, then a backup in progress right now.
+        for d in stride(from: 5, through: 0, by: -1) { run(running, Double(d) * day + 23 * hour, dur: 600, .success, added(d)) }
+        if liveRun {
+            let sleeper = Process()
+            sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            sleeper.arguments = ["14400"]
+            if (try? sleeper.run()) != nil {
+                let pid = sleeper.processIdentifier
+                var r = OperationRecord(kind: .backup, planID: running.id, repoID: running.repo.key, title: running.id)
+                r.start = now.addingTimeInterval(-7 * min)
+                r.pid = pid
+                History.append(r)
+                var prog = BackupProgress()
+                prog.percent = 0.42; prog.filesDone = 5_130; prog.totalFiles = 12_200
+                prog.bytesDone = 3_100_000_000; prog.totalBytes = 7_400_000_000; prog.secondsRemaining = 540
+                RunFiles.write(RunStatus(opID: r.id, planID: running.id, pid: pid, start: r.start, progress: prog))
+            }
+        }
+
+        // A restore and a check from the UI, so Activity has other kinds of rows.
+        var chk = OperationRecord(kind: .check, planID: nil, repoID: b2.key, title: "demo-cloud")
+        chk.start = now.addingTimeInterval(-2 * day); chk.end = chk.start.addingTimeInterval(95)
+        chk.status = .success; chk.message = "Repository is healthy"
+        History.append(chk)
+        var rs = OperationRecord(kind: .restore, planID: nil, repoID: ssd.key, title: "3fa81c2e")
+        rs.start = now.addingTimeInterval(-5 * day); rs.end = rs.start.addingTimeInterval(7)
+        rs.status = .failed; rs.message = "Fatal: cannot create target /Volumes/DEMO-USB/restore: permission denied"
+        History.append(rs)
+    }
+}

@@ -1,0 +1,85 @@
+import AppKit
+import SwiftUI
+import MacrestCore
+
+// macrest-run run <plan>
+// Headless-by-design backup runner, launched by launchd. No Dock icon, no main window: it shows the
+// Time Machine-style toast, runs restic through BackupRunner, records the result, then exits.
+
+let args = CommandLine.arguments
+if args.count >= 3, args[1] == "seed-demo" {  // UI fixture: macrest-run seed-demo <dir>
+    DemoSeed.write(to: args[2])
+    print("Seeded demo data in \(args[2]). Run the app with MACREST_HOME=\(args[2])")
+    exit(0)
+}
+guard args.count >= 3, args[1] == "run" else {
+    FileHandle.standardError.write(Data("usage: macrest-run run <plan>\n".utf8))
+    exit(64)
+}
+let planID = args[2]
+
+@MainActor
+final class RunnerDelegate: NSObject, NSApplicationDelegate {
+    let runner: BackupRunner
+    let toast = ToastController()
+    var sigterm: DispatchSourceSignal?
+
+    init(planID: String) { runner = BackupRunner(planID: planID) }
+
+    func stop() {
+        runner.requestStop()
+        toast.stopping()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGTERM, SIG_IGN)
+        let s = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        s.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.stop() } }
+        s.resume()
+        sigterm = s
+
+        Task { @MainActor [self] in
+            let rec = await runner.run(
+                onStart: { [weak self] r in
+                    self?.toast.begin(title: "Backing up “\(r.title)”") { [weak self] in self?.stop() }
+                },
+                onProgress: { [weak self] p in self?.toast.update(p) })
+            guard let rec = rec else {  // already running: this scheduled tick is skipped
+                FileHandle.standardError.write(Data("\(Date()): skipped, \(planID) is still running\n".utf8))
+                NSApp.terminate(nil)
+                return
+            }
+            finish(rec)
+        }
+    }
+
+    private func finish(_ rec: OperationRecord) {
+        var linger = 0.5
+        let firstLine = rec.message.split(separator: "\n").first.map(String.init) ?? rec.message
+        switch rec.status {
+        case .success:
+            toast.finish(success: true, title: "Backup complete", detail: "“\(rec.title)” · \(rec.message)")
+            linger = 6
+        case .failed:
+            toast.finish(success: false, title: "Backup failed", detail: firstLine)
+            Notifier.post("Backup failed: \(rec.title)", firstLine)
+            linger = 11
+        case .cancelled:
+            toast.dismiss()
+        case .running:
+            break
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(linger * 1_000_000_000))
+            NSApp.terminate(nil)
+        }
+    }
+}
+
+MainActor.assumeIsolated {
+    let delegate = RunnerDelegate(planID: planID)
+    let app = NSApplication.shared
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { app.run() }
+}

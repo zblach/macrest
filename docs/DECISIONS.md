@@ -1,0 +1,214 @@
+# Design decisions
+
+Newest last. Each entry: what we decided, why, and what we rejected. Append; don't rewrite history.
+If a decision is reversed, add a new entry that says so and link the old one.
+
+## 1. Native macOS app around restic, not a port of Backrest
+macrest drives the `restic` binary and keeps no server. Backrest is the inspiration (plans, retention, snapshot
+browser) but no code is copied; Backrest is GPLv3, so the licence of macrest is still to be chosen before the first push.
+Rejected: reimplementing restic's repository format; embedding a web UI.
+
+## 2. launchd, not cron, and backups do not depend on the UI
+One LaunchAgent per plan (`io.github.zblach.macrest.plan.<id>`) runs `macrest-run run <id>` directly.
+The UI is an occasional management/status layer (think "Time Machine replacement"); it observes and can
+kickstart or SIGTERM, nothing more. Disabled plans keep an agent without a schedule so Back Up Now works.
+Per-plan user plists cannot use `SMAppService.agent`; backups only run while the user is logged in.
+
+## 3. Event-driven, not polling, where an event source exists
+The standing rule: no timer-based polling loops where inotify/kqueue-style sources exist. Calendar one-shots are
+fine, and where no event source exists (e.g. network reachability on macOS) polling is acceptable.
+Applied: file watchers for status; one-shot deadline timers plus wake notifications for freshness and overrun alerts.
+
+## 4. Bundle ID `io.github.zblach.macrest`
+`zbla.ch` is a private domain and is not given out. The ID lives in `Identity.bundleID` and must be kept in sync
+with `scripts/build-app.sh` (Info.plist), selfcheck, tests and the README.
+
+## 5. Repository is embedded in the plan (no separate repo entity)
+Considered a first-class repo with M:N plans. Rejected as over-engineering: two plans to one destination just
+duplicate the destination. A repo's identity is `Repo.key` (hash of the normalised URI), which keys the Keychain
+slots and the snapshot cache, so duplicated plans share typed secrets. Concurrency between plans on one repo
+relies on restic's own locking (`--retry-lock 10m`). "Restore only" is a plan with no sources, and a flat list in the UI.
+
+## 6. Secrets are references, not copies
+Sources: typed value (macrest Keychain item), existing Keychain item, command, file. Referenced passwords go to
+restic through `RESTIC_PASSWORD_COMMAND` / `RESTIC_PASSWORD_FILE`, so they never enter macrest's environment.
+Backends (1Password, Bitwarden, Vault...) are command templates, not new enum cases. One shared editor component
+serves the repo password and every environment credential. The Keychain source has an item picker that reads only
+service/account names. Rejected: a custom text syntax in the UI (kept in core as `EnvSpec`, to be removed).
+
+## 7. Health comes from the repository
+A plan is overdue when the repository has no snapshot from this install's hosts (see 19) carrying the plan's tags within a window
+derived from the schedule (override: "Warn after"). "Extra tags" lets a plan adopt pre-macrest snapshots.
+This catches backups that silently stopped running, which a last-run record cannot. Not yet decided: pruning of
+adopted snapshots (forget is scoped to `plan:<id>` and this install's hosts, grouped by tags).
+
+## 8. Schedules are few and named
+Hourly (a stable random minute within +-8 of the hour, hidden from the UI, to avoid thundering herds), Daily with
+chosen weekdays (replaces "weekly"), Monthly, Every N hours. Legacy `weekly` decodes as daily.
+Retention is a strategy first (keep everything / recent 30 / balanced / Time Machine style), custom counts only on request.
+Exclusions are either inline patterns or exclude files, never both.
+
+## 9. One run per plan; overruns are announced
+Debounce is a per-plan flock, so a tick that finds the plan running is skipped (logged to stderr). A run that
+outlasts the schedule period posts one notification. Not debounced per destination: restic handles that.
+
+## 10. History in SQLite, not JSONL
+`events.jsonl` was append-only with flock-guarded compaction and unbounded growth. History moves to
+`history.sqlite` (system libsqlite3, WAL), which also holds each run's log text, so there is no second store of
+per-run files. Pruning by count and age keeps the latest failure and success per plan. Writers are the runner and the UI;
+readers are notified by a `DistributedNotificationCenter` post (libnotify is not importable from SwiftPM here), not by watching the file. See the implementation notes in
+`Sources/MacrestCore/History.swift`.
+
+## 11. Demo fixture for UI work
+`macrest-run seed-demo <dir>` writes (all names deliberately fake, prefixed `demo-`, never mirroring real plans or hosts) a config and a history full of healthy, failed, "retried", flaky, skipped, partial,
+overrunning and interrupted runs. Run the app against it with `MACREST_HOME=<dir>`. A custom `MACREST_HOME` disables
+launchd syncing entirely, so demo plans can never replace or remove real agents. Retries in the fixture are simulated
+as consecutive runs whose message starts "Attempt n of m"; the real retry design (entry 'Open') may differ, so treat the
+fixture as a UI aid, not a spec.
+
+The fixture also covers two states that need no failure: `demo-scheduled` (enabled, never run: the blue card) and
+`demo-running` (a detached `sleep` stands in for the runner so its pid is live; the card shows orange with progress).
+Stop on that plan kills the `sleep`, after which the run reads as interrupted, which is the real crash path. Its pid
+is dead after the sleep exits (4 h) or a reboot; re-seed to refresh. The fixture's `demo-nas` password command uses a
+stub `op` inside the demo dir, never the real 1Password CLI.
+
+Update: the local-path demo plans (`demo-notes`, `demo-running`, `demo-scheduled`, restore-only `demo-archive`) point at
+real restic repositories built by `scripts/demo-repos.sh` (password file, back-dated snapshots via `restic backup --time`,
+two hosts, plan tags). The Snapshots tab and the browser therefore show real data. `demo-cloud`, `demo-usb` and `demo-nas`
+stay unreachable on purpose: they are the failure demos.
+
+## 12. Sidebar: flat list, no folders
+The sidebar is a flat list of backups under a non-collapsible "Backups" header (`Section.collapsible(false)`).
+Folder hierarchies are rejected as overkill: drag/drop, expand state, selection in collapsed groups and failure rollups
+for a list that typically has two to five items. If the list outgrows that (more than ~8 plans), add an optional
+single-level `group: String?` on `Plan`, rendered as one sidebar `Section` per group, set from Advanced. No nesting.
+
+## 13. Run lifecycle: events, a view, an explicit state machine (designed, not built)
+Today `runs` has one row per run, written at start and overwritten at finish. That cannot represent a run that never
+started, a failure after success, retries, or an interrupted long run. Design:
+
+- **Run created at scheduling time** and carried through to the end:
+  `scheduled(fire_at, reason) -> preamble -> execution -> postamble -> outcome`. `scheduled` covers calendar ticks,
+  retry backoff, postponed runs, countdowns and waiting-for-mount. Terminal for the pre-fire stage: `superseded`
+  (plan edited/disabled/deleted) and `missed` (fire_at passed, nothing fired). A plan has at most one pending
+  scheduled run. The runner tolerates a missing row by creating the run directly at `started`.
+- **Phases** (`phase_entered` events): preamble = lock, validate, preconditions, resolve secrets; execution = restic
+  backup; postamble = forget/prune, check, notify. Failure meaning depends on the phase: preamble or execution
+  failure fails the run; postamble failure leaves the run succeeded and adds a warning.
+- **Outcomes** (terminal, absorbing): `succeeded`, `failed`, `cancelled`, `interrupted`. Enforced by a partial unique
+  index (one terminal event per run). A late terminal event is stored as an `anomaly` and never changes state.
+  `record(event)` runs in one IMMEDIATE transaction through a pure, table-testable `next(state, event)`.
+- **Warnings are data, not state**: a list of (step, message) on a run. Unreadable files (restic exit 3) and a failed
+  prune are warnings on a succeeded run (green with a glyph). Repeats escalate at plan-health level, not run level
+  (e.g. 3 consecutive failed prunes turn plan health red). No `partial` status.
+- **Storage**: append-only `run_events(seq, run_id, at, kind, detail)`; `runs` becomes a VIEW over it (status = the
+  terminal event, else running); logs live in `run_logs(run_id, log)`. Replaying events must reproduce the view.
+- **reconcile()** (app launch, wake, next runner tick; idempotent): a `running` run whose lock is free gets an
+  `interrupted` event; a `scheduled` run past fire_at becomes `missed`, diagnosed from `launchctl print` (asleep vs
+  agent not loaded vs binary missing at the plist path). Liveness comes from the kernel-released flock and pid, so
+  there are no heartbeats and no polling.
+- **A later `check` that finds corruption is a repository fact**, recorded as its own run and surfaced as repo health.
+  It never retroactively fails the backup run of that day.
+- **Retries**: each attempt is its own run, linked by `group_id`; `retry_scheduled` points at the successor. Failures
+  are classified transient (retry) or permanent (do not). Preamble failures dedupe on a signature
+  (plan + phase + reason): notify once, stay red until a run gets past that point.
+- **Preflight**: `macrest-run preflight <plan>` runs the preamble without restic. The app runs it on save and at
+  launch, so a 3 AM failure becomes a 2 PM warning and Keychain prompts appear while someone is present.
+- **Colors**: scheduled (blue), executing in any phase with a phase label (orange), succeeded (green, warning
+  glyph if any), failed with no retry left (red), cancelled or paused (gray), overdue (yellow), missed (gray/yellow).
+  A failed attempt with a retry pending is blue ("Retry at 10:40, attempt 2 of 3").
+- **Restic only.** An executor abstraction for rsync or other tools was considered and rejected: restic gives
+  snapshots, freshness ground truth, retention and restore, which are most of the product, and users are better
+  served by restic anyway. The lifecycle code should still not mention restic, as hygiene, not as a goal.
+- Pre-release, so the old `runs` table is dropped, not migrated. The demo fixture is rewritten to emit events.
+
+## 14. Retry window, suspension, `skipped`, and what "missed" means
+- **Retry window = min(24 h, schedule period)**, delays 10 min / 30 min / 2 h / 6 h inside it. An hourly plan never retries
+  past its own next tick; a daily plan can retry for a day. The next calendar tick supersedes a pending retry.
+- **Warning escalation threshold is 3** consecutive occurrences of the same warning (plan health turns red).
+- **`skipped` is a terminal outcome**: the runner fired and chose not to run (suspended, precondition unmet such as an
+  unmounted destination or a metered network, overlap). It is not a failure and never alerts. This replaces "unmounted
+  destination is a failure".
+- **Suspension**: a global, expiring "pause backups" switch (`suspendedUntil` in config), checked in the preamble so
+  launchd keeps firing and nothing is unloaded. Suspended ticks are `skipped`; overdue is not alarmed while suspended; on
+  resume, overdue plans get a catch-up run at now. Distinct from a plan's own `enabled` flag.
+- **`missed` is recorded and never alerts**. Only `overdue` (about the data) is an alarm. `missed`, `skipped` and `failed` are
+  causes folded into the overdue detail line. A missed tick is not overdue when the window tolerates it (an hourly 3 h
+  window absorbs two) or a later run produced a snapshot; overdue can occur without any missed tick (all ticks failed).
+- **Catch-up is not a mechanism**, just the choice of the next scheduled run's `fire_at` (next occurrence, or now when overdue).
+- **The next scheduled run is written when a run starts**, not when it ends, so overruns keep their next tick on record.
+
+## 15. Everything is a delay: intents and attempts (supersedes parts of 13 and 14)
+`missed`, `skipped`, `superseded`, retry and catch-up were five names for one fact: a backup that was meant to happen
+has not happened yet. Replaced by one model:
+- A plan has one nullable value, **`due_since`** (the oldest unsatisfied planned time): set by a tick when null, cleared by a
+  success, by a matching snapshot in the repository, or by disabling/deleting the plan. Ticks coalesce into it. It is a value
+  with four rules, not a second state machine.
+- A run is an **attempt** at satisfying the intent, ending `succeeded`, `failed`, `cancelled` or `interrupted`. A
+  non-success carries a **reason** and a **class** (transient, permanent, deliberate). A skip is a `cancelled` attempt with a
+  deliberate reason; there is no `skipped`, `missed` or `superseded` state, and no catch-up mechanism (the open intent
+  simply gets an attempt at the next opportunity, e.g. on resume).
+- **Delay** = now - `due_since`. Colour, wording and alerting derive from the delay, the reason and the plan's window:
+  blue on time, yellow delayed within the window, red beyond it or on a permanent reason, gray when suspended or paused.
+  Overdue stays the only alarm.
+- The repository remains ground truth: a matching snapshot satisfies the intent (manual runs, other machines, adopted history).
+- Unchanged from 13 and 14: phases and their failure meaning, warnings as data (threshold 3), checks as separate runs,
+  events plus views with the unique-terminal index, reconcile, suspension (a deliberate reason), preflight, retry window
+  min(24 h, period) with delays 10 min / 30 min / 2 h / 6 h, next tick recorded when an attempt starts.
+Rejected: separate states for each cause of lateness; a catch-up policy as its own concept.
+See `docs/LIFECYCLE.md`.
+
+## 16. Wanted, happened, computed (refines 13 and 15)
+Three layers, each with one job: **intents** (what we wanted: immutable "a backup was due at T"), **events** (what happened:
+append-only, including attempts, outcomes and observations such as "the repository shows a snapshot"), and **computed state**
+(whether an intent is satisfied, how late, the reason, the colour), derived from the two and never stored. An intent is
+closed by an event (`intent_satisfied`, `intent_dropped`), not by editing it, so there is one source of truth. Ticks open an
+intent only when the plan has no unsatisfied one (checked in the writing transaction). `reconcile()` compares wanted with
+observed and appends the missing observations. Closed intents give lateness history for free.
+Rejected: a mutable `status` on intents (two sources of truth); dropping the event table; deriving everything with no
+intents table (loses lateness history). Replaces the "one nullable `due_since` value" wording in entry 15.
+
+## 17. The database is a write-once log
+No row is ever updated. `intents`, `run_events` and `run_log` (log text as append-only chunks, so a crashed run keeps what it
+printed) only receive inserts; a run's status and an intent's lateness are views. This replaces today's upserted `runs` row
+(pre-release, so the old table is dropped, not migrated). The database enforces it: `BEFORE UPDATE` triggers abort on every
+table and `BEFORE DELETE` aborts unless the retention prune has set a connection-local flag. The prune removes whole old
+runs and intents (keeping the latest success and failure per plan); it is the only destructive operation and never edits a
+fact. Mutable things stay out of the database: plans and settings live in `config.json`. Optional later: suspend/resume as
+events, so the log also shows when backups were paused.
+Principle: persisted state is exactly two things. `config.json` holds what the user or UI asked for (validated, mutable);
+`history.sqlite` holds facts (write-once). Anything else is ephemeral (live status files, locks) or derived and
+regenerable (LaunchAgent plists, caches). Persisted state beyond that only causes trouble.
+Rejected: updating a run row's status or log in place; tracking an intent's status on the intent.
+
+## 18. Restores, checks and forgets run in the worker, with a preflight inspect step (designed, not built)
+Long operations started from the UI (restore, check, forget) are intents of those kinds, picked up by `macrest-run work`
+under launchd, with the same lock, live status file, events, log chunks and notifications as backups. The app then owns no
+long-running restic child processes, so quitting or crashing it never kills a restore, and reopening it shows progress and
+Stop. Test Connection, Initialize and the snapshot listing stay in the app (short, interactive, may need a Keychain prompt).
+- **Preflight runs in the worker, at the "inspect" step of the Restore sheet**: file list, count and size, free space,
+  would-overwrite list, and a write probe on the target. Privacy (TCC) grants attach to the executable that touches the
+  folder, so only the worker's probe surfaces the prompt that the real run would hit, while the user is looking at the
+  sheet. The same applies to backups: preflight reads each source path from the runner so access problems appear on save.
+- **Manual intents are not automatic**: one attempt, no backoff, no overdue window; a failure stays failed and notifies;
+  retrying is the user's decision. Completion or failure raises a toast.
+- To verify on a real machine: that the privacy prompt is attributed to `macrest-run` when launched by launchd.
+
+## 19. Host name is the install's identity, not the network's
+The machine hostname moves with DHCP/DNS; a change would make every plan "overdue" and split restic's forget groups
+(default `host,paths`) into groups that never age out. So the install picks a name once (Bonjour `LocalHostName`, which
+is already the short form, else a random `mac-xxxxxx`) and keeps it in `identity.json` for its lifetime. Every backup passes
+`--host <name>`; freshness and the Snapshots filter match `name` plus `knownHosts` (the pre-pin machine hostname, and
+every earlier name after a rename in Settings). Forget runs with `--host` for each of those and `--group-by tags`, so
+hostname history and paths edits stay one retention group. Nothing resolves this name; it is only snapshot metadata.
+Also from the same review: a per-plan "keep Mac awake" idle-sleep assertion during runs (on by default); agents are
+only synced from an app in /Applications or ~/Applications (never a translocated or build copy); sync defers an
+agent reload while that plan's backup holds its run lock, because `bootout` would kill it.
+
+## Open
+Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
+Snapshots tab shows restic's raw `exit_error` JSON line under the real error; show only the human message.
+Retry/redelivery with failure classification; preconditions (path exists, AC power, network, time window);
+pre-start countdown toast with Postpone/Skip; hooks; native sleep assertion replacing `caffeinate`;
+`check-health` runner mode; signing, notarisation and bundling restic; licence; importing Backrest config.
+Existing user setup (`~/.config/backup/`) is the first acceptance test; macrest must stay general (no hardcoded B2/ZFS/1Password).

@@ -1,0 +1,516 @@
+import AppKit
+import SwiftUI
+import MacrestCore
+
+enum Selection: Hashable {
+    case plan(String), activity
+}
+
+struct ContentView: View {
+    @EnvironmentObject var app: AppState
+    @State private var selection: Selection?
+    @State private var editing: Plan?
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $selection) {
+                Section("Backups") {
+                    ForEach(app.config.plans) { p in
+                        let h = app.health(of: p)
+                        let dim = p.restoreOnly || !p.enabled
+                        // HStack, not Label: Label pins the icon to the first text line, so it looks small and
+                        // off-centre next to a two-line row. Centre it on the whole row instead.
+                        HStack(spacing: 10) {
+                            StatusSymbol(name: p.restoreOnly ? "externaldrive" : (p.enabled ? h.symbol : "pause.circle"),
+                                         spinning: p.enabled && !p.restoreOnly && h == .running)
+                                .font(.system(size: 19))
+                                .foregroundStyle(dim ? Color.secondary : h.color)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(p.id)
+                                Text(p.restoreOnly ? "Restore only" : (p.enabled ? p.schedule.summary : "Paused"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .tag(Selection.plan(p.id))
+                    }
+                }
+                .collapsible(false)
+                Section {
+                    Label("Activity", systemImage: "list.bullet.rectangle").tag(Selection.activity)
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 240)
+            .toolbar {
+                ToolbarItem {
+                    Menu {
+                        Button("New Backup…") { editing = Plan() }
+                        Button("Open Existing Repository…") { editing = Plan(enabled: false, restoreOnly: true) }
+                    } label: { Label("Add", systemImage: "plus") }
+                }
+            }
+        } detail: {
+            VStack(spacing: 0) {
+                banners
+                detail
+            }
+        }
+        .sheet(item: $editing) { PlanEditor(plan: $0).environmentObject(app) }
+        .alert("macrest", isPresented: Binding(get: { app.alert != nil }, set: { if !$0 { app.alert = nil } })) {
+            Button("OK") {}
+        } message: { Text(app.alert ?? "") }
+    }
+
+    @ViewBuilder private var banners: some View {
+        if app.resticMissing {
+            Banner(text: "restic not found. Run `brew install restic`, or set its path in Settings.", color: .orange)
+        }
+        ForEach(app.syncErrors, id: \.self) { Banner(text: $0, color: .red) }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch selection {
+        case .plan(let id):
+            if let p = app.config.plans.first(where: { $0.id == id }) {
+                PlanView(plan: p) { editing = p }.id(p.id)
+            } else { placeholder }
+        case .activity:
+            OperationList(records: app.history)
+        case nil:
+            placeholder
+        }
+    }
+
+    private var placeholder: some View {
+        ContentUnavailableView("Select a backup", systemImage: "externaldrive.badge.timemachine",
+                               description: Text("Add one with +: choose what to back up, where to, and when."))
+    }
+}
+
+struct Banner: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text)
+            .font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(color.opacity(0.18))
+    }
+}
+
+struct PlanView: View {
+    @EnvironmentObject var app: AppState
+    let plan: Plan
+    let edit: () -> Void
+    @State private var confirmDelete = false
+    @State private var tab: Int
+    @State private var logRecord: OperationRecord?
+
+    init(plan: Plan, edit: @escaping () -> Void) {
+        self.plan = plan
+        self.edit = edit
+        _tab = State(initialValue: plan.restoreOnly ? 1 : 0)
+    }
+
+    private var runningThis: Bool { app.isBackingUp(plan) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !plan.restoreOnly {
+                Picker("", selection: $tab) {
+                    Text("Overview").tag(0)
+                    Text("Snapshots").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 260)
+                .padding(8)
+            }
+            if tab == 0 && !plan.restoreOnly { overview } else { SnapshotsView(plan: plan) }
+        }
+        .sheet(item: $logRecord) { LogSheet(record: $0) }
+        .navigationTitle(plan.id)
+        .toolbar {
+            ToolbarItemGroup {
+                if !plan.restoreOnly {
+                    if runningThis {
+                        Button("Stop", systemImage: "stop.fill") { app.stop(plan) }
+                            .disabled(app.live[plan.id]?.stopping == true)
+                            .help("Stop this backup")
+                    } else {
+                        Button("Back Up Now", systemImage: "play.fill") { app.backupNow(plan) }
+                            .help("Back up now")
+                    }
+                }
+                Button("Check", systemImage: "checkmark.shield") { app.runCheck(plan) }
+                    .help("Check the repository for errors (restic check)")
+                Button("Edit", systemImage: "pencil", action: edit)
+                    .help("Edit this backup")
+                Button("Delete", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                    .help("Delete this backup")
+            }
+        }
+        .confirmationDialog("Delete “\(plan.id)”?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive) { app.deletePlan(plan) }
+            if !plan.restoreOnly {
+                Button("Stop Backing Up, Keep Restorable") { app.keepRestoreOnly(plan) }
+            }
+        } message: { Text("Snapshots already in the repository are never touched.") }
+    }
+
+    private var overview: some View {
+        Form {
+            Section { StatusCard(plan: plan) }
+            Section("Details") {
+                LabeledContent("Destination", value: plan.repo.uri)
+                LabeledContent("Paths") {
+                    VStack(alignment: .trailing) {
+                        ForEach(plan.paths, id: \.self) { Text($0).font(.callout.monospaced()) }
+                    }
+                }
+                if !plan.excludeFiles.isEmpty {
+                    LabeledContent("Exclude files") {
+                        VStack(alignment: .trailing) {
+                            ForEach(plan.excludeFiles, id: \.self) { Text($0).font(.callout.monospaced()) }
+                        }
+                    }
+                }
+                if !plan.excludes.isEmpty {
+                    LabeledContent("Excludes") {
+                        VStack(alignment: .trailing) {
+                            ForEach(plan.excludes, id: \.self) { Text($0).font(.callout.monospaced()) }
+                        }
+                    }
+                }
+                LabeledContent("Schedule", value: plan.enabled ? plan.schedule.summary : "Paused")
+                LabeledContent("Retention", value: plan.retention.summary)
+                LabeledContent("Overdue after", value: "\(Int(plan.freshnessHours)) h without a snapshot")
+            }
+            Section("Runs") {
+                let runs = app.history.filter { $0.planID == plan.id || $0.repoID == plan.repo.key }
+                if runs.isEmpty {
+                    Text("No runs yet").foregroundStyle(.secondary)
+                }
+                ForEach(runs.prefix(50)) { r in
+                    RunRow(r: r, showLog: r.kind == .backup && r.status != .running) { logRecord = r }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct SnapshotsView: View {
+    @EnvironmentObject var app: AppState
+    let plan: Plan
+    @State private var snapshots: [Snapshot] = []
+    @State private var selected: Snapshot.ID?
+    @State private var loading = false
+    @State private var error: String?
+    enum Scope: Hashable { case mine, all }
+    @State private var scope: Scope = .mine
+
+    /// Snapshots that count as this plan's: this install's host names and the plan's tags (the same rule freshness uses).
+    private var mine: [Snapshot] { snapshots.filter { FreshnessCheck.matches(plan, $0, hosts: app.identity.all) } }
+    /// "This backup" matched nothing although the repository has snapshots: show everything, and say so.
+    private var fellBack: Bool { !plan.restoreOnly && scope == .mine && mine.isEmpty && !snapshots.isEmpty }
+    private var shown: [Snapshot] { plan.restoreOnly || scope == .all || fellBack ? snapshots : mine }
+
+    var body: some View {
+        VSplitView {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(plan.repo.uri).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                    if !plan.restoreOnly {
+                        Picker("", selection: $scope) {
+                            Text("This backup").tag(Scope.mine)
+                            Text("Everything in repository").tag(Scope.all)
+                        }
+                        .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 320)
+                    }
+                    if loading { ProgressView().controlSize(.small) }
+                }
+                .padding([.horizontal, .top], 10)
+                if let e = error {
+                    Text(e).font(.callout).foregroundStyle(.red).textSelection(.enabled).padding(.horizontal, 10)
+                }
+                if fellBack {
+                    Text("No snapshots match this backup’s host and tags. Showing everything in the repository.")
+                        .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10)
+                }
+                Table(shown, selection: $selected) {
+                    TableColumn("Time") { Text($0.time.formatted(date: .abbreviated, time: .shortened)) }
+                    TableColumn("Host") { Text($0.hostname) }
+                    TableColumn("Paths") { Text($0.paths.joined(separator: ", ")).lineLimit(1) }
+                    TableColumn("Tags") { Text(($0.tags ?? []).joined(separator: ", ")).lineLimit(1) }
+                    TableColumn("ID") { Text($0.shortId).font(.callout.monospaced()) }
+                }
+            }
+            .frame(minHeight: 180)
+
+            if let s = snapshots.first(where: { $0.id == selected }) {
+                SnapshotBrowser(plan: plan, snapshot: s).id(s.id)
+            } else {
+                ContentUnavailableView("Select a snapshot to browse its files", systemImage: "folder")
+            }
+        }
+        .task(id: plan.id) { await load() }
+        .onChange(of: app.live.count) { _, _ in Task { await load() } }
+        .onChange(of: app.run.isIdle) { _, idle in if idle { Task { await load() } } }
+        .toolbar {
+            ToolbarItem { Button("Refresh", systemImage: "arrow.clockwise") { Task { await load() } } }
+        }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do { snapshots = try await app.snapshots(plan) } catch {
+            self.error = error.localizedDescription
+            snapshots = []
+        }
+        selected = nil
+    }
+}
+
+struct SnapshotBrowser: View {
+    @EnvironmentObject var app: AppState
+    let plan: Plan
+    let snapshot: Snapshot
+    @State private var path = "/"
+    @State private var nodes: [Node] = []
+    @State private var selection = Set<String>()
+    @State private var error: String?
+    @State private var loading = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { path = (path as NSString).deletingLastPathComponent; selection = [] } label: {
+                    Image(systemName: "chevron.up")
+                }
+                .disabled(path == "/")
+                Text(path).font(.callout.monospaced()).lineLimit(1).truncationMode(.head)
+                Spacer()
+                if loading { ProgressView().controlSize(.small) }
+                Button("Restore…", action: restore)
+            }
+            .padding(8)
+            Divider()
+            if let e = error { Text(e).font(.callout).foregroundStyle(.red).padding(8) }
+            List(nodes, selection: $selection) { n in
+                HStack {
+                    Image(systemName: n.isDir ? "folder.fill" : "doc")
+                        .foregroundStyle(n.isDir ? Color.blue : Color.secondary)
+                    Text(n.name)
+                    Spacer()
+                    if let s = n.size, !n.isDir {
+                        Text(ByteCountFormatter.string(fromByteCount: s, countStyle: .file))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let m = n.mtime {
+                        Text(m.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary).frame(width: 130, alignment: .trailing)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { if n.isDir { path = n.path; selection = [] } }
+            }
+        }
+        .task(id: path) { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do { nodes = try await app.ls(plan, snapshot: snapshot.id, path: path) } catch {
+            self.error = error.localizedDescription
+            nodes = []
+        }
+    }
+
+    private func restore() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Restore Here"
+        panel.message = "Choose where to restore to"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let includes = selection.isEmpty ? (path == "/" ? [] : [path]) : Array(selection)
+        app.restore(plan: plan, snapshot: snapshot, includes: includes, target: url.path)
+    }
+}
+
+/// The plan's state at a glance, in colour: scheduled, running, complete, failed, overdue, paused.
+struct StatusCard: View {
+    @EnvironmentObject var app: AppState
+    let plan: Plan
+
+    private var lastSuccess: OperationRecord? {
+        app.history.first { $0.planID == plan.id && $0.kind == .backup && $0.status == .success }
+    }
+    private var next: String? {
+        app.nextRun(for: plan).map { "Next run " + $0.formatted(date: .abbreviated, time: .shortened) }
+    }
+
+    private var content: (title: String, detail: String, symbol: String, color: Color) {
+        let rel = RelativeDateTimeFormatter()
+        switch app.health(of: plan) {
+        case .running, .queued:
+            let p = app.liveProgress(plan)
+            let pct = p.map { $0.totalBytes > 0 ? " · \(Int($0.percent * 100))%" : "" } ?? ""
+            let since = app.live[plan.id].map { "Started " + rel.localizedString(for: $0.start, relativeTo: Date()) } ?? "Starting"
+            return ("Running", since + pct, "arrow.triangle.2.circlepath", .orange)
+        case .stopping:
+            return ("Stopping…", "Waiting for restic to exit", "stop.circle", .orange)
+        case .ok(let d):
+            let msg = lastSuccess?.message ?? ""
+            return ("Complete", [rel.localizedString(for: d, relativeTo: Date()), msg, next].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                    "checkmark.circle.fill", .green)
+        case .failed(let d, let msg):
+            let first = msg.split(separator: "\n").first.map(String.init) ?? msg
+            return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, "exclamationmark.triangle.fill", .red)
+        case .cancelled(let d):
+            return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), "slash.circle", .gray)
+        case .overdue(let d):
+            return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", "exclamationmark.triangle", .yellow)
+        case .neverRun:
+            return plan.enabled ? ("Scheduled", next ?? plan.schedule.summary, "calendar.badge.clock", .blue)
+                                : ("Paused", "Not scheduled. Back up manually, or enable the plan.", "pause.circle", .gray)
+        }
+    }
+
+    var body: some View {
+        let c = content
+        HStack(spacing: 12) {
+            StatusSymbol(name: c.symbol, spinning: app.health(of: plan) == .running).font(.system(size: 26)).foregroundStyle(c.color)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(c.title).font(.headline)
+                Text(c.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
+            }
+            Spacer()
+        }
+        .padding(14)
+        .background(c.color.opacity(0.13), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(c.color.opacity(0.35)))
+    }
+}
+
+/// One run: coloured status, summary, when and how long, and a Log link.
+struct RunRow: View {
+    let r: OperationRecord
+    var showLog = false
+    var onLog: () -> Void = {}
+
+    private var duration: String? {
+        guard let e = r.end else { return nil }
+        let f = DateComponentsFormatter()
+        f.allowedUnits = [.hour, .minute, .second]
+        f.unitsStyle = .abbreviated
+        return f.string(from: max(1, e.timeIntervalSince(r.start)))
+    }
+
+    private var icon: (String, Color) {
+        switch r.status {
+        case .success: return ("checkmark.circle.fill", .green)
+        case .failed: return ("exclamationmark.triangle.fill", .red)
+        case .cancelled: return ("slash.circle", .gray)
+        case .running: return ("arrow.triangle.2.circlepath", .orange)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top) {
+            StatusSymbol(name: icon.0, spinning: r.status == .running).foregroundStyle(icon.1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(r.kind.rawValue.capitalized) · \(r.title)").fontWeight(.medium)
+                Text(r.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(r.start.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                if let d = duration { Text(d).font(.caption2).foregroundStyle(.tertiary) }
+            }
+            if showLog { Button("Log", action: onLog).buttonStyle(.link).font(.caption) }
+        }
+    }
+}
+
+struct OperationList: View {
+    let records: [OperationRecord]
+
+    var body: some View {
+        if records.isEmpty {
+            ContentUnavailableView("No activity yet", systemImage: "clock")
+        } else {
+            List(records) { RunRow(r: $0) }
+        }
+    }
+}
+
+/// One run's stored log, read from the history database.
+struct LogSheet: View {
+    let record: OperationRecord
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("\(record.title) · \(record.start.formatted(date: .abbreviated, time: .standard))").font(.headline)
+            ScrollView {
+                Text(text.isEmpty ? "No log was recorded for this run." : text)
+                    .font(.callout.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(8)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Button("Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                .disabled(text.isEmpty)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(width: 640, height: 420)
+        .task { text = History.log(for: record.id) ?? "" }
+    }
+}
+
+struct SettingsView: View {
+    @EnvironmentObject var app: AppState
+    @State private var path = ""
+    @State private var hostName = ""
+
+    var body: some View {
+        Form {
+            TextField("restic binary", text: $path, prompt: Text(Restic.locate().map(\.path) ?? "not found"))
+                .onSubmit { app.setResticPath(path) }
+            Button("Choose…") {
+                let p = NSOpenPanel()
+                p.canChooseFiles = true
+                p.canChooseDirectories = false
+                if p.runModal() == .OK, let u = p.url { path = u.path; app.setResticPath(u.path) }
+            }
+            Text("Leave empty to auto-detect (bundled copy, Homebrew, PATH). restic 0.16 or newer is required.")
+                .font(.caption).foregroundStyle(.secondary)
+            TextField("Snapshot host name", text: $hostName)
+                .onSubmit { app.renameHost(hostName); hostName = app.identity.name }
+            Text(app.identity.knownHosts.isEmpty
+                 ? "Recorded on every snapshot. Fixed for this install; network hostname changes don't affect it."
+                 : "Recorded on every snapshot. Snapshots from \(app.identity.knownHosts.joined(separator: ", ")) also count as this Mac’s.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+        .onAppear { path = app.config.resticPath ?? ""; hostName = app.identity.name }
+        .frame(width: 480, height: 280)
+    }
+}
