@@ -29,7 +29,7 @@ public struct Schedule: Codable, Equatable, Hashable {
     public var day: Int
     public var intervalHours: Int
 
-    public init(kind: Kind = .daily, hour: Int = 2, minute: Int = 0,
+    public init(kind: Kind = .daily, hour: Int = 3, minute: Int = 30,
                 weekdays: Set<Int> = [0, 1, 2, 3, 4, 5, 6], day: Int = 1, intervalHours: Int = 4) {
         self.kind = kind; self.hour = hour; self.minute = minute
         self.weekdays = weekdays; self.day = day; self.intervalHours = intervalHours
