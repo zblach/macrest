@@ -237,6 +237,8 @@ Rules (Apple HIG Color, IBM Carbon status indicators): system colours only, so l
 free; never the user's accent colour (varies per machine); at most five hues plus neutrals; every state has a distinct
 glyph and label, so neutrals are told apart by glyph, not shade. Rejected: yellow for in progress (reads as warning,
 confusable with orange, fails 3:1 on light backgrounds); fixed RGB (cornflower, dark red, light grey).
+Shapes carry meaning too (road-sign logic, `Tone.symbol`): red octagon = needs you (stop), orange inverted triangle =
+heads-up (yield), indigo square calendar = scheduled; routine states are circles.
 
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
