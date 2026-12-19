@@ -14,7 +14,7 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                Section("Backups") {
+                Section {
                     ForEach(app.config.plans) { p in
                         let h = app.health(of: p)
                         let dim = p.restoreOnly || !p.enabled
@@ -22,9 +22,9 @@ struct ContentView: View {
                         // off-centre next to a two-line row. Centre it on the whole row instead.
                         HStack(spacing: 10) {
                             StatusSymbol(name: p.restoreOnly ? "externaldrive" : (p.enabled ? h.symbol : "pause.circle"),
-                                         spinning: p.enabled && !p.restoreOnly && h == .running)
+                                         spinning: p.enabled && !p.restoreOnly && h.spins)
                                 .font(.system(size: 19))
-                                .foregroundStyle(dim ? Color.secondary : h.color)
+                                .foregroundStyle(p.restoreOnly ? Color.secondary : (dim ? Tone.paused.color : h.color))
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p.id)
@@ -33,6 +33,12 @@ struct ContentView: View {
                             }
                         }
                         .tag(Selection.plan(p.id))
+                    }
+                } header: {
+                    HStack {
+                        Text("Backups")
+                        Spacer()
+                        LegendButton()
                     }
                 }
                 .collapsible(false)
@@ -346,6 +352,17 @@ struct SnapshotBrowser: View {
     }
 }
 
+/// ⓘ that opens the colour key.
+struct LegendButton: View {
+    @State private var shown = false
+    var body: some View {
+        Button { shown.toggle() } label: { Image(systemName: "info.circle") }
+            .buttonStyle(.plain)
+            .help("What the colours mean")
+            .popover(isPresented: $shown, arrowEdge: .trailing) { LegendView() }
+    }
+}
+
 /// The plan's state at a glance, in colour: scheduled, running, complete, failed, halted, overdue, paused.
 struct StatusCard: View {
     @EnvironmentObject var app: AppState
@@ -365,35 +382,37 @@ struct StatusCard: View {
             let p = app.liveProgress(plan)
             let pct = p.map { $0.totalBytes > 0 ? " · \(Int($0.percent * 100))%" : "" } ?? ""
             let since = app.live[plan.id].map { "Started " + rel.localizedString(for: $0.start, relativeTo: Date()) } ?? "Starting"
-            return ("Running", since + pct, "arrow.triangle.2.circlepath", .orange)
+            return ("Running", since + pct, "arrow.triangle.2.circlepath", Tone.busy.color)
         case .stopping:
-            return ("Stopping…", "Waiting for restic to exit", "stop.circle", .orange)
+            return ("Stopping…", "Waiting for restic to exit", "stop.circle", Tone.busy.color)
         case .ok(let d):
             let msg = lastSuccess?.message ?? ""
             return ("Complete", [rel.localizedString(for: d, relativeTo: Date()), msg, next].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                    "checkmark.circle.fill", .green)
+                    "checkmark.circle.fill", Tone.ok.color)
         case .failed(let d, let msg):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
-            return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, "exclamationmark.triangle.fill", .red)
+            return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, "exclamationmark.triangle.fill", Tone.headsUp.color)
         case .halted(let d, let msg, let n):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
             return ("Halted after \(n) failed runs",
                     "Last " + rel.localizedString(for: d, relativeTo: Date()) + " · " + first + " · resumes on its own when a run succeeds",
-                    "exclamationmark.arrow.circlepath", .red)
+                    "exclamationmark.arrow.circlepath", Tone.needsYou.color)
         case .cancelled(let d):
-            return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), "slash.circle", .gray)
+            return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), "xmark.circle", Tone.cancelled.color)
+        case .skipped(let d):
+            return ("Skipped", rel.localizedString(for: d, relativeTo: Date()), "forward.end.circle", Tone.skipped.color)
         case .overdue(let d):
-            return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", "exclamationmark.triangle", .yellow)
+            return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", "exclamationmark.triangle", Tone.needsYou.color)
         case .neverRun:
-            return plan.enabled ? ("Scheduled", next ?? plan.schedule.summary, "calendar.badge.clock", .blue)
-                                : ("Paused", "Not scheduled. Back up manually, or enable the plan.", "pause.circle", .gray)
+            return plan.enabled ? ("Scheduled", next ?? plan.schedule.summary, "calendar.badge.clock", Tone.scheduled.color)
+                                : ("Paused", "Not scheduled. Back up manually, or enable the plan.", "pause.circle", Tone.paused.color)
         }
     }
 
     var body: some View {
         let c = content
         HStack(spacing: 12) {
-            StatusSymbol(name: c.symbol, spinning: app.health(of: plan) == .running).font(.system(size: 26)).foregroundStyle(c.color)
+            StatusSymbol(name: c.symbol, spinning: app.health(of: plan).spins).font(.system(size: 26)).foregroundStyle(c.color)
             VStack(alignment: .leading, spacing: 2) {
                 Text(c.title).font(.headline)
                 Text(c.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
@@ -422,10 +441,11 @@ struct RunRow: View {
 
     private var icon: (String, Color) {
         switch r.status {
-        case .success: return ("checkmark.circle.fill", .green)
-        case .failed: return ("exclamationmark.triangle.fill", .red)
-        case .cancelled: return ("slash.circle", .gray)
-        case .running: return ("arrow.triangle.2.circlepath", .orange)
+        case .success: return ("checkmark.circle.fill", Tone.ok.color)
+        case .failed: return ("exclamationmark.triangle.fill", Tone.headsUp.color)
+        case .cancelled: return ("xmark.circle", Tone.cancelled.color)
+        case .skipped: return ("forward.end.circle", Tone.skipped.color)
+        case .running: return ("arrow.triangle.2.circlepath", Tone.busy.color)
         }
     }
 

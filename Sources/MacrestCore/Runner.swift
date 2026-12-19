@@ -76,7 +76,7 @@ public final class BackupRunner {
                 case .postpone: try? await Task.sleep(nanoseconds: UInt64(PreStartPrompt.postponeBy * 1_000_000_000))
                 case .skip:
                     var skipped = OperationRecord(kind: .backup, planID: planID, repoID: plan.repo.key, title: planID)
-                    skipped.status = .cancelled
+                    skipped.status = .skipped
                     skipped.message = "Skipped at the pre-start prompt"
                     skipped.end = Date()
                     History.append(skipped)

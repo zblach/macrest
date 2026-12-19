@@ -105,7 +105,7 @@ public enum DemoSeed {
         for i in stride(from: 20, through: 0, by: -1) {
             let ago = Double(i) * 6 * hour + 20 * min
             if (8...15).contains(i) {
-                run(s, ago, dur: 0, .cancelled, "Skipped: /Volumes/DEMO-USB is not mounted")
+                run(s, ago, dur: 0, .skipped, "Skipped: /Volumes/DEMO-USB is not mounted")
             } else if i == 4 {
                 run(s, ago, dur: 41, .success, added(i) + " · prune failed: unable to create lock in backend: repository is already locked")
             } else {

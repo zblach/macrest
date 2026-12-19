@@ -47,7 +47,9 @@ struct MacrestApp: App {
 
     private var menuSymbol: String {
         if !app.live.isEmpty || !app.run.isIdle { return "arrow.triangle.2.circlepath" }
-        return app.failedPlans.isEmpty && app.overduePlans.isEmpty ? "externaldrive.badge.timemachine" : "externaldrive.badge.exclamationmark"
+        // Only "needs you" (red) changes the glyph; heads-ups stay in the menu.
+        let needsYou = app.config.plans.contains { $0.enabled && !$0.restoreOnly && app.health(of: $0).tone == .needsYou }
+        return needsYou ? "externaldrive.badge.exclamationmark" : "externaldrive.badge.timemachine"
     }
 
     var body: some Scene {

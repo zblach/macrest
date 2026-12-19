@@ -325,7 +325,7 @@ let demoHome = home + "-demo"
 DemoSeed.write(to: demoHome, liveRun: false)
 let demoRuns = History.load(limit: 1000)
 check(demoRuns.count == 120, "demo history seeded (\(demoRuns.count) rows)")
-check(Set(demoRuns.map(\.status)) == [.success, .failed, .cancelled], "demo covers success, failure and skipped/cancelled")
+check(Set(demoRuns.map(\.status)) == [.success, .failed, .cancelled, .skipped], "demo covers success, failure, skipped and cancelled")
 check(ConfigStore.load().plans.contains { $0.restoreOnly }, "demo config includes a restore-only plan")
 setenv("MACREST_HOME", home, 1)
 try? FileManager.default.removeItem(atPath: demoHome)

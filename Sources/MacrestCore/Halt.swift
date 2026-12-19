@@ -14,7 +14,7 @@ public enum HaltPolicy {
             switch r.status {
             case .failed: n += 1
             case .success: return n
-            case .cancelled, .running: continue
+            case .cancelled, .skipped, .running: continue
             }
         }
         return n

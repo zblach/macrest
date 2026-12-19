@@ -37,6 +37,49 @@ enum RunState {
     }
 }
 
+/// The one colour map for every status in the app: sidebar, detail header, history rows, menu bar and the legend.
+/// Colours say what the user should make of it; see docs/DECISIONS.md (22).
+enum Tone: CaseIterable {
+    case scheduled, busy, ok, headsUp, needsYou, cancelled, paused, skipped
+
+    var color: Color {
+        switch self {
+        case .scheduled: return Color(red: 0.39, green: 0.58, blue: 0.93)  // cornflower: a blueprint, nothing yet
+        case .busy: return .yellow
+        case .ok: return .green
+        case .headsUp: return .orange
+        case .needsYou: return .red
+        case .cancelled: return Color(red: 0.55, green: 0.10, blue: 0.10)  // dark red
+        case .paused: return .gray
+        case .skipped: return Color(white: 0.72)                         // light grey
+        }
+    }
+    var label: String {
+        switch self {
+        case .scheduled: return "Scheduled"
+        case .busy: return "In progress"
+        case .ok: return "OK"
+        case .headsUp: return "Heads-up"
+        case .needsYou: return "Needs you"
+        case .cancelled: return "Cancelled"
+        case .paused: return "Paused"
+        case .skipped: return "Skipped"
+        }
+    }
+    var meaning: String {
+        switch self {
+        case .scheduled: return "Set up and waiting for its first run."
+        case .busy: return "macrest is working on it right now."
+        case .ok: return "Last run succeeded and the snapshot is recent."
+        case .headsUp: return "Something went wrong once, or a run is stalled or overrunning. Usually fixes itself."
+        case .needsYou: return "Halted after repeated failures, or overdue: no recent snapshot. Won’t fix itself."
+        case .cancelled: return "A run was stopped before it finished."
+        case .paused: return "Turned off by you."
+        case .skipped: return "A run was deliberately not started."
+        }
+    }
+}
+
 /// Derived per-plan status: live run state first, then the last finished backup.
 enum PlanHealth: Equatable {
     case neverRun, queued, running, stopping
@@ -45,6 +88,7 @@ enum PlanHealth: Equatable {
     /// Several failed runs in a row: scheduled ticks only probe and resume on their own (see HaltPolicy).
     case halted(Date, String, Int)
     case cancelled(Date)
+    case skipped(Date)
     /// The repository has no recent enough snapshot for this plan (last one at the given date, if any).
     case overdue(Date?)
 
@@ -62,6 +106,7 @@ enum PlanHealth: Equatable {
         case .failed(let d, _): return "Failed · \(Self.rel(d))"
         case .halted(_, _, let n): return "Halted after \(n) failures"
         case .cancelled(let d): return "Cancelled · \(Self.rel(d))"
+        case .skipped(let d): return "Skipped · \(Self.rel(d))"
         case .overdue(let d): return d.map { "Overdue · last snapshot \(Self.rel($0))" } ?? "Overdue"
         }
     }
@@ -74,20 +119,43 @@ enum PlanHealth: Equatable {
         case .ok: return "checkmark.circle.fill"
         case .failed: return "exclamationmark.triangle.fill"
         case .halted: return "exclamationmark.arrow.circlepath"
-        case .cancelled: return "slash.circle"
+        case .cancelled: return "xmark.circle"
+        case .skipped: return "forward.end.circle"
         case .overdue: return "exclamationmark.triangle"
         }
     }
-    var color: Color {
+    var tone: Tone {
         switch self {
-        case .cancelled: return .secondary
-        case .neverRun: return .blue
-        case .queued, .running, .stopping: return .orange
-        case .ok: return .green
-        case .failed: return .red
-        case .halted: return .red
-        case .overdue: return .yellow
+        case .neverRun: return .scheduled
+        case .queued, .running, .stopping: return .busy
+        case .ok: return .ok
+        case .failed: return .headsUp
+        case .halted, .overdue: return .needsYou
+        case .cancelled: return .cancelled
+        case .skipped: return .skipped
         }
+    }
+    var color: Color { tone.color }
+    /// In progress: the symbol turns.
+    var spins: Bool { self == .running }
+}
+
+/// The colour key, shown from the ⓘ next to "Backups".
+struct LegendView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Tone.allCases, id: \.self) { t in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Circle().fill(t.color).frame(width: 10, height: 10)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(t.label).font(.callout.weight(.semibold))
+                        Text(t.meaning).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
     }
 }
 

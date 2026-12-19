@@ -177,7 +177,8 @@ public struct StoredSecrets: Equatable {
 
 public struct OperationRecord: Codable, Identifiable, Equatable {
     public enum Kind: String, Codable { case backup, forget, check, restore, initialize }
-    public enum Status: String, Codable { case running, success, failed, cancelled }
+    /// `cancelled`: stopped by the user mid-run. `skipped`: deliberately not started (prompt Skip). Neither counts toward a halt.
+    public enum Status: String, Codable { case running, success, failed, cancelled, skipped }
     public var id = UUID()
     public var kind: Kind
     public var planID: String?

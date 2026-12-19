@@ -160,6 +160,7 @@ final class AppState: ObservableObject {
                 let n = HaltPolicy.consecutiveFailures(planID: plan.id, in: history)
                 return n >= HaltPolicy.threshold ? .halted(when, last.message, n) : .failed(when, last.message)
             case .cancelled: return .cancelled(when)
+            case .skipped: return .skipped(when)
             case .success:
                 if case .stale(let snap, _)? = fresh { return .overdue(snap) }
                 return .ok(when)

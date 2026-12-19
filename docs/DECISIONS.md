@@ -227,6 +227,14 @@ Rule: **decouple UI from function.** Nothing that makes backups happen may depen
 - **Overrun**: a run outlasting its schedule period (built). A projected collision (now + restic ETA past the next
   slot, once past ~5 min or 10%) is an early overrun warning, not a stall.
 
+## 22. One colour map (Tone), shown in a legend
+Every status surface uses `Tone` (Health.swift); the ⓘ beside "Backups" shows the key. Colours say what to make of it:
+cornflower = scheduled, nothing yet · yellow + spinning arrows = in progress, macrest is busy · green = OK ·
+orange = heads-up (one failure, stalled, overrun; usually self-heals) · red = needs you (halted, overdue) ·
+dark red = cancelled (stopped mid-run) · grey = paused (your choice) · light grey = skipped (deliberately not started).
+Red is reserved for "won't fix itself"; only red changes the menu bar glyph. Greys are kept to two, distinct in value,
+because subtle shades read as "disabled". `skipped` is its own run status, separate from `cancelled`.
+
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
 Snapshots tab shows restic's raw `exit_error` JSON line under the real error; show only the human message.

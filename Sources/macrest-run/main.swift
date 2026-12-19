@@ -82,7 +82,7 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
                 Notifier.post("Backup failed: \(rec.title)", firstLine)
             }
             linger = 11
-        case .cancelled:
+        case .cancelled, .skipped:
             toast.dismiss()
         case .running:
             break
