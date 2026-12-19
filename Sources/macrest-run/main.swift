@@ -44,8 +44,9 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
                     self?.toast.begin(title: "Backing up “\(r.title)”") { [weak self] in self?.stop() }
                 },
                 onProgress: { [weak self] p in self?.toast.update(p) })
-            guard let rec = rec else {  // already running: this scheduled tick is skipped
-                FileHandle.standardError.write(Data("\(Date()): skipped, \(planID) is still running\n".utf8))
+            guard let rec = rec else {  // already running, or paused and still unavailable: this tick is skipped
+                let why = runner.quietSkip ?? "\(planID) is still running"
+                FileHandle.standardError.write(Data("\(Date()): skipped, \(why)\n".utf8))
                 NSApp.terminate(nil)
                 return
             }
@@ -59,10 +60,20 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
         switch rec.status {
         case .success:
             toast.finish(success: true, title: "Backup complete", detail: "“\(rec.title)” · \(rec.message)")
+            if runner.transition == .resumed {
+                Notifier.post("Backups resumed: \(rec.title)", "The backup ran successfully again; scheduled runs are back to normal.")
+            }
             linger = 6
+        case .failed where runner.quiet:  // still paused: the pause notification already said so
+            toast.dismiss()
         case .failed:
             toast.finish(success: false, title: "Backup failed", detail: firstLine)
-            Notifier.post("Backup failed: \(rec.title)", firstLine)
+            if runner.transition == .paused {
+                Notifier.post("Backups paused: \(rec.title)",
+                              "\(PausePolicy.threshold) failed runs in a row (\(firstLine)). macrest keeps checking and resumes on its own.")
+            } else {
+                Notifier.post("Backup failed: \(rec.title)", firstLine)
+            }
             linger = 11
         case .cancelled:
             toast.dismiss()

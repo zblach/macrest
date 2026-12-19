@@ -375,6 +375,11 @@ struct StatusCard: View {
         case .failed(let d, let msg):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
             return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, "exclamationmark.triangle.fill", .red)
+        case .paused(let d, let msg, let n):
+            let first = msg.split(separator: "\n").first.map(String.init) ?? msg
+            return ("Paused after \(n) failed runs",
+                    "Last " + rel.localizedString(for: d, relativeTo: Date()) + " · " + first + " · resumes on its own when a run succeeds",
+                    "pause.circle.fill", .gray)
         case .cancelled(let d):
             return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), "slash.circle", .gray)
         case .overdue(let d):

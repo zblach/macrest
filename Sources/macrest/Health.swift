@@ -42,6 +42,8 @@ enum PlanHealth: Equatable {
     case neverRun, queued, running, stopping
     case ok(Date)
     case failed(Date, String)
+    /// Several failed runs in a row: scheduled ticks only probe and resume on their own (see PausePolicy).
+    case paused(Date, String, Int)
     case cancelled(Date)
     /// The repository has no recent enough snapshot for this plan (last one at the given date, if any).
     case overdue(Date?)
@@ -58,6 +60,7 @@ enum PlanHealth: Equatable {
         case .stopping: return "Stopping…"
         case .ok(let d): return "OK · \(Self.rel(d))"
         case .failed(let d, _): return "Failed · \(Self.rel(d))"
+        case .paused(_, _, let n): return "Paused after \(n) failures"
         case .cancelled(let d): return "Cancelled · \(Self.rel(d))"
         case .overdue(let d): return d.map { "Overdue · last snapshot \(Self.rel($0))" } ?? "Overdue"
         }
@@ -70,6 +73,7 @@ enum PlanHealth: Equatable {
         case .stopping: return "stop.circle.fill"
         case .ok: return "checkmark.circle.fill"
         case .failed: return "exclamationmark.triangle.fill"
+        case .paused: return "pause.circle.fill"
         case .cancelled: return "slash.circle"
         case .overdue: return "exclamationmark.triangle"
         }
@@ -81,6 +85,7 @@ enum PlanHealth: Equatable {
         case .queued, .running, .stopping: return .orange
         case .ok: return .green
         case .failed: return .red
+        case .paused: return .gray
         case .overdue: return .yellow
         }
     }

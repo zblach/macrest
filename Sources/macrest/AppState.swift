@@ -156,7 +156,9 @@ final class AppState: ObservableObject {
         if let last = history.first(where: { $0.planID == plan.id && $0.kind == .backup && $0.status != .running }) {
             let when = last.end ?? last.start
             switch last.status {
-            case .failed: return .failed(when, last.message)
+            case .failed:
+                let n = PausePolicy.consecutiveFailures(planID: plan.id, in: history)
+                return n >= PausePolicy.threshold ? .paused(when, last.message, n) : .failed(when, last.message)
             case .cancelled: return .cancelled(when)
             case .success:
                 if case .stale(let snap, _)? = fresh { return .overdue(snap) }
@@ -172,7 +174,9 @@ final class AppState: ObservableObject {
     }
 
     var failedPlans: [Plan] {
-        config.plans.filter { if case .failed = health(of: $0) { return true } else { return false } }
+        config.plans.filter {
+            switch health(of: $0) { case .failed, .paused: return true; default: return false }
+        }
     }
 
     var overduePlans: [Plan] {
@@ -335,10 +339,12 @@ final class AppState: ObservableObject {
             var env = ProcessInfo.processInfo.environment
             env["MACREST_HOME"] = home
             p.environment = env
-            do { try p.run() } catch { alert = "Could not start the backup: \(error.localizedDescription)" }
+            ManualRun.request(plan.id)
+            do { try p.run() } catch { ManualRun.cancel(plan.id); alert = "Could not start the backup: \(error.localizedDescription)" }
             return
         }
-        if let err = LaunchAgent.kickstart(plan) { alert = "Could not start the backup: \(err)" }
+        ManualRun.request(plan.id)
+        if let err = LaunchAgent.kickstart(plan) { ManualRun.cancel(plan.id); alert = "Could not start the backup: \(err)" }
     }
 
     func stop(_ plan: Plan) { stop(planID: plan.id) }

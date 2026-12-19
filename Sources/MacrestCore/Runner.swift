@@ -11,6 +11,13 @@ public final class BackupRunner {
     private var finished = false
     private var overrunTask: Task<Void, Never>?
     private var progressHandler: ((BackupProgress) -> Void)?
+    /// Why `run` returned nil without running: nil means another run holds the lock.
+    public private(set) var quietSkip: String?
+    /// Set when the run finished: what it did to the plan's pause state.
+    public private(set) var transition: PausePolicy.Transition = .none
+    /// The plan is (still) paused after this run and it wasn't manual: don't toast or notify.
+    public private(set) var quiet = false
+    public private(set) var manual = false
 
     public init(planID: String) { self.planID = planID }
 
@@ -41,7 +48,8 @@ public final class BackupRunner {
         return m >= 120 && m % 60 == 0 ? "\(m / 60) hours" : (m == 60 ? "1 hour" : "\(m) minutes")
     }
 
-    /// Returns nil, logging nothing, when this plan is already running.
+    /// Returns nil, logging nothing, when this plan is already running, or (with `quietSkip` set) when it is
+    /// paused and its destination is still unavailable.
     public func run(onStart: ((OperationRecord) -> Void)? = nil,
                     onProgress: ((BackupProgress) -> Void)? = nil) async -> OperationRecord? {
         guard let l = RunLock.tryAcquire(AppPaths.lock(planID)) else { return nil }
@@ -50,6 +58,14 @@ public final class BackupRunner {
 
         let config = ConfigStore.load()
         let plan = config.plans.first { $0.id == planID }
+        manual = ManualRun.consume(planID)
+        let priorFailures = PausePolicy.consecutiveFailures(planID: planID, in: History.load())
+        if priorFailures >= PausePolicy.threshold, !manual, let plan = plan,
+           let problem = await Preconditions.destinationProblem(plan.repo) {
+            quietSkip = "paused after \(priorFailures) failed runs; still unavailable: \(problem)"
+            lock = nil
+            return nil
+        }
         var rec = OperationRecord(kind: .backup, planID: planID, repoID: plan?.repo.key ?? "", title: planID)
         rec.pid = getpid()
         History.append(rec)
@@ -118,6 +134,8 @@ public final class BackupRunner {
         }
 
         finished = true
+        transition = PausePolicy.transition(priorFailures: priorFailures, status: rec.status)
+        quiet = !manual && priorFailures >= PausePolicy.threshold && rec.status == .failed
         overrunTask?.cancel()
         rec.end = Date()
         History.append(rec, log: logText(rec, detail: detail))

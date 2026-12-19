@@ -207,6 +207,18 @@ Also from the same review: every run holds an idle-sleep assertion until it ends
 only synced from an app in /Applications or ~/Applications (never a translocated or build copy); sync defers an
 agent reload while that plan's backup holds its run lock, because `bootout` would kill it.
 
+## 20. launchd is the daemon; the runner decides; the app presents
+Rule: **decouple UI from function.** Nothing that makes backups happen may depend on a UI process.
+- **Per-plan LaunchAgents stay** as the durable clock: they fire whether or not anything of ours is running.
+  Rejected: a long-lived macrest daemon owning scheduling (one more process to keep alive, and less durable).
+- **`macrest-run` is the brain of each tick.** It reads durable state (config, history, ephemeral markers) and decides:
+  run, stay quiet while paused, or ask. Pause is computed from history (N consecutive failed runs), never stored, and
+  resumes on the first tick whose preconditions pass.
+- **`macrest` (menu bar app, login item) is presentation only**: menu bar icon, progress panel, native notifications and
+  their actions, editor, history. It talks to the runner through the store and timed questions.
+- **The runner never waits on the UI past a timeout.** No app, no answer, or Focus all mean "run on schedule".
+- Consequence for testing: the UI is a function of store fixtures (DemoSeed); runner decisions are tested headless.
+
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
 Snapshots tab shows restic's raw `exit_error` JSON line under the real error; show only the human message.
