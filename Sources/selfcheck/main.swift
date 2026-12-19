@@ -231,7 +231,8 @@ check(PausePolicy.transition(priorFailures: 1, status: .success) == .none, "succ
 
 // MARK: pre-start prompt (transport needs a run loop; only the no-answer path is checked here)
 @MainActor func promptTimeout() async -> PreStartPrompt.Answer { await PreStartPrompt.ask(planID: "p", timeout: 0.2) }
-check(await promptTimeout() == .run, "no answer to the pre-start prompt means run")
+let promptAnswer = await promptTimeout()
+check(promptAnswer == .run, "no answer to the pre-start prompt means run")
 
 // MARK: host identity
 let seeded = HostIdentity.make(seed: "zaks-mbp", machineHostname: "zaks-mbp.lan.example")
