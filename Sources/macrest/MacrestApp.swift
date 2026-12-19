@@ -1,10 +1,38 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 import MacrestCore
+
+/// Routes notification actions (the pre-start prompt) back to the runner that asked.
+final class NotificationResponder: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        if let p = Notifier.promptAnswer(response) { PreStartPrompt.reply(token: p.token, p.answer) }
+        done()
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let responder = NotificationResponder()
+    private var promptObserver: NSObjectProtocol?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Must be set before launch finishes so a response that launched the app is delivered.
+        UNUserNotificationCenter.current().delegate = responder
+        Notifier.registerPromptCategory()
+        promptObserver = DistributedNotificationCenter.default().addObserver(
+            forName: PreStartPrompt.question, object: nil, queue: .main) { n in
+            guard let plan = n.userInfo?["plan"] as? String, let token = n.userInfo?["token"] as? String else { return }
+            Notifier.postPrompt(planID: plan, token: token, minutes: n.userInfo?["minutes"] as? Int ?? 5)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
     }

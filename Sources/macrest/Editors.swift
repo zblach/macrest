@@ -198,7 +198,11 @@ struct PlanEditor: View {
                 Section {
                     TextField("Name", text: $plan.id).disabled(!isNew)
                     if let p = idProblem { Text(p).font(.caption).foregroundStyle(.red) }
-                    if !restoreOnly { Toggle("Enabled", isOn: $plan.enabled) }
+                    if !restoreOnly {
+                        Toggle("Enabled", isOn: $plan.enabled)
+                        Toggle("Ask 5 minutes before scheduled runs", isOn: $plan.askFirst)
+                            .help("A notification offers Run Now, Postpone 1 Hour or Skip. No answer means it runs.")
+                    }
                 }
                 if !restoreOnly {
                     Section("Back up (one path per line)") {

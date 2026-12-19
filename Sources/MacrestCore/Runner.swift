@@ -18,6 +18,8 @@ public final class BackupRunner {
     /// The plan is (still) paused after this run and it wasn't manual: don't toast or notify.
     public private(set) var quiet = false
     public private(set) var manual = false
+    /// Whether a presenter (the macrest app) is running to show the pre-start prompt. Without one, don't ask.
+    public var presenterRunning: () -> Bool = { false }
 
     public init(planID: String) { self.planID = planID }
 
@@ -65,6 +67,24 @@ public final class BackupRunner {
             quietSkip = "paused after \(priorFailures) failed runs; still unavailable: \(problem)"
             lock = nil
             return nil
+        }
+        // Holding the lock while asking/postponing means later ticks are skipped, not stacked.
+        if let plan = plan, plan.askFirst, !manual {
+            ask: while presenterRunning() {
+                switch await PreStartPrompt.ask(planID: planID) {
+                case .run: break ask
+                case .postpone: try? await Task.sleep(nanoseconds: UInt64(PreStartPrompt.postponeBy * 1_000_000_000))
+                case .skip:
+                    var skipped = OperationRecord(kind: .backup, planID: planID, repoID: plan.repo.key, title: planID)
+                    skipped.status = .cancelled
+                    skipped.message = "Skipped at the pre-start prompt"
+                    skipped.end = Date()
+                    History.append(skipped)
+                    finished = true
+                    lock = nil
+                    return skipped
+                }
+            }
         }
         var rec = OperationRecord(kind: .backup, planID: planID, repoID: plan?.repo.key ?? "", title: planID)
         rec.pid = getpid()

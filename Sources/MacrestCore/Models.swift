@@ -111,19 +111,21 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var excludeCaches: Bool
     /// restic --one-file-system: don't cross into other mounted volumes under the sources.
     public var oneFileSystem: Bool
+    /// Scheduled runs ask first (native notification: Run Now / Postpone 1 Hour / Skip); no answer means run.
+    public var askFirst: Bool
 
     public init(id: String = "", repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
                 enabled: Bool = true, restoreOnly: Bool = false, extraTags: [String] = [],
-                expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false) {
+                expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false) {
         self.id = id; self.repo = repo; self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
         self.schedule = schedule; self.retention = retention; self.enabled = enabled
         self.restoreOnly = restoreOnly; self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
-        self.excludeCaches = excludeCaches; self.oneFileSystem = oneFileSystem
+        self.excludeCaches = excludeCaches; self.oneFileSystem = oneFileSystem; self.askFirst = askFirst
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, excludeCaches, oneFileSystem
+        case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
     }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -140,6 +142,7 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         expectedWithinHours = try c.decodeIfPresent(Double.self, forKey: .expectedWithinHours)
         excludeCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeCaches) ?? true
         oneFileSystem = try c.decodeIfPresent(Bool.self, forKey: .oneFileSystem) ?? false
+        askFirst = try c.decodeIfPresent(Bool.self, forKey: .askFirst) ?? false
     }
 
     /// Same tag convention as Backrest, so snapshots stay interchangeable.

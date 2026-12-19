@@ -24,7 +24,14 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
     let toast = ToastController()
     var sigterm: DispatchSourceSignal?
 
-    init(planID: String) { runner = BackupRunner(planID: planID) }
+    init(planID: String) {
+        runner = BackupRunner(planID: planID)
+        runner.presenterRunning = {
+            NSRunningApplication.runningApplications(withBundleIdentifier: Identity.bundleID).contains {
+                $0.processIdentifier != getpid() && $0.executableURL?.lastPathComponent == "macrest"
+            }
+        }
+    }
 
     func stop() {
         runner.requestStop()

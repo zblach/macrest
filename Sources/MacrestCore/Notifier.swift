@@ -10,6 +10,39 @@ public enum Notifier {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
+    /// Actions for the pre-start prompt. Dismissing it means Skip (as with the old alerter script); clicking it, Run Now.
+    public static func registerPromptCategory() {
+        guard available else { return }
+        let cat = UNNotificationCategory(
+            identifier: PreStartPrompt.category,
+            actions: [UNNotificationAction(identifier: PreStartPrompt.Answer.run.rawValue, title: "Run Now"),
+                      UNNotificationAction(identifier: PreStartPrompt.Answer.postpone.rawValue, title: "Postpone 1 Hour"),
+                      UNNotificationAction(identifier: PreStartPrompt.Answer.skip.rawValue, title: "Skip", options: [.destructive])],
+            intentIdentifiers: [], options: [.customDismissAction])
+        UNUserNotificationCenter.current().setNotificationCategories([cat])
+    }
+
+    public static func postPrompt(planID: String, token: String, minutes: Int) {
+        guard available else { return }
+        let c = UNMutableNotificationContent()
+        c.title = "Backup of “\(planID)” starts in \(minutes) minutes"
+        c.body = "Run now, postpone an hour, or skip this one. No answer means it runs."
+        c.categoryIdentifier = PreStartPrompt.category
+        c.userInfo = ["token": token]
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "prompt-" + token, content: c, trigger: nil))
+    }
+
+    /// Maps a notification response to a prompt answer, if it was a prompt.
+    public static func promptAnswer(_ r: UNNotificationResponse) -> (token: String, answer: PreStartPrompt.Answer)? {
+        guard let token = r.notification.request.content.userInfo["token"] as? String else { return nil }
+        switch r.actionIdentifier {
+        case PreStartPrompt.Answer.postpone.rawValue: return (token, .postpone)
+        case PreStartPrompt.Answer.skip.rawValue, UNNotificationDismissActionIdentifier: return (token, .skip)
+        default: return (token, .run)
+        }
+    }
+
     public static func post(_ title: String, _ body: String) {
         guard available else { return }
         let c = UNMutableNotificationContent()
