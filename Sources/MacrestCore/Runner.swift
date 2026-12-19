@@ -87,6 +87,7 @@ public final class BackupRunner {
             guard let bin = Restic.locate(override: config.resticPath) else {
                 throw ResticError(message: "restic not found. Install it (brew install restic) or set its path in macrest Settings.")
             }
+            if let problem = await Preconditions.destinationProblem(repo) { throw ResticError(message: problem) }
             let restic = Restic(binary: bin)
             let sum = try await restic.backup(plan: plan, host: host.name, repo: repo, job: job) { [weak self] p in
                 Task { @MainActor in self?.handleProgress(p) }

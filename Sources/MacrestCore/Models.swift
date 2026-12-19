@@ -107,18 +107,23 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var extraTags: [String]
     /// Override for how long without a matching snapshot counts as overdue; derived from the schedule if nil.
     public var expectedWithinHours: Double?
+    /// restic --exclude-caches: skip directories holding a CACHEDIR.TAG.
+    public var excludeCaches: Bool
+    /// restic --one-file-system: don't cross into other mounted volumes under the sources.
+    public var oneFileSystem: Bool
 
     public init(id: String = "", repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
                 enabled: Bool = true, restoreOnly: Bool = false, extraTags: [String] = [],
-                expectedWithinHours: Double? = nil) {
+                expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false) {
         self.id = id; self.repo = repo; self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
         self.schedule = schedule; self.retention = retention; self.enabled = enabled
         self.restoreOnly = restoreOnly; self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
+        self.excludeCaches = excludeCaches; self.oneFileSystem = oneFileSystem
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours
+        case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, excludeCaches, oneFileSystem
     }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -133,6 +138,8 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         restoreOnly = try c.decodeIfPresent(Bool.self, forKey: .restoreOnly) ?? false
         extraTags = try c.decodeIfPresent([String].self, forKey: .extraTags) ?? []
         expectedWithinHours = try c.decodeIfPresent(Double.self, forKey: .expectedWithinHours)
+        excludeCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeCaches) ?? true
+        oneFileSystem = try c.decodeIfPresent(Bool.self, forKey: .oneFileSystem) ?? false
     }
 
     /// Same tag convention as Backrest, so snapshots stay interchangeable.

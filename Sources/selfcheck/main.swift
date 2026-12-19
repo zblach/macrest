@@ -213,6 +213,10 @@ check(FreshnessCheck.evaluate(lap, snapshots: [], now: t0) == .missing, "empty r
 check(!localHostname().isEmpty, "local hostname available")
 check(FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0, hosts: ["new-name", "m5"]).isOK, "snapshots under a known older host name still count")
 
+// MARK: preconditions
+check(Preconditions.parseDF("Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s5 100 50 50 50% /System/Volumes/Data\n") == "/System/Volumes/Data", "df mount point")
+check(Preconditions.parseDF("Filesystem 512-blocks Used Available Capacity Mounted on\nhost:/x 100 50 50 50% /Volumes/zfs root\n") == "/Volumes/zfs root", "df mount point with spaces")
+
 // MARK: host identity
 let seeded = HostIdentity.make(seed: "zaks-mbp", machineHostname: "zaks-mbp.lan.example")
 check(seeded.name == "zaks-mbp" && seeded.knownHosts == ["zaks-mbp.lan.example"], "identity seeds from LocalHostName, remembers machine hostname")
@@ -265,6 +269,14 @@ func endToEnd() async {
     let argv = (try? String(contentsOfFile: home + "/restic-args.txt", encoding: .utf8)) ?? ""
     check(argv.contains("plan:e2e") && argv.contains("laptop"), "extra tags are passed to restic backup")
     check(argv.contains("--host \(HostIdentity.current().name)"), "backup pins --host to the install identity")
+    check(argv.contains("--exclude-caches") && !argv.contains("--one-file-system"), "exclude-caches on, one-file-system off by default")
+
+    var gone = cfg; gone.plans = [Plan(id: "usb", repo: Repo(uri: "/Volumes/macrest-selfcheck-absent/repo", password: .none), paths: [home])]
+    ConfigStore.save(gone)
+    let unmounted = await BackupRunner(planID: "usb").run()
+    check(unmounted?.status == .failed && unmounted?.message.contains("Is /Volumes/macrest-selfcheck-absent mounted") == true,
+          "unmounted /Volumes destination fails before restic (\(unmounted?.message ?? ""))")
+    ConfigStore.save(cfg)
     check(!RunLock.isHeld(AppPaths.lock("e2e")), "lock released after run")
     check(RunFiles.active().isEmpty, "live status removed after run")
     _ = sawProgress  // progress arrives via a main-actor hop; not asserted

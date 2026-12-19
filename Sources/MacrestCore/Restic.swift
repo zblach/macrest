@@ -270,6 +270,8 @@ public struct Restic {
         for t in plan.extraTags { a += ["--tag", t] }
         for e in plan.excludes { a += ["--exclude", e] }
         for f in plan.excludeFiles { a += ["--exclude-file", (f as NSString).expandingTildeInPath] }
+        if plan.excludeCaches { a.append("--exclude-caches") }
+        if plan.oneFileSystem { a.append("--one-file-system") }
         a += plan.paths
         let summary = Locked<BackupSummary?>(nil)
         let r = try await run(a, repo: repo, stored: stored, job: job) { line in

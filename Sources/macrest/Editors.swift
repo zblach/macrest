@@ -222,6 +222,9 @@ struct PlanEditor: View {
                             TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 50)
                             Text("restic patterns, one per line.").font(.caption).foregroundStyle(.secondary)
                         }
+                        Toggle("Skip cache folders (CACHEDIR.TAG)", isOn: $plan.excludeCaches)
+                        Toggle("Stay on the source’s volume", isOn: $plan.oneFileSystem)
+                            .help("Don't descend into other disks or network mounts found under the backed-up folders.")
                     }
                 }
                 Section("Destination") {
