@@ -21,7 +21,7 @@ struct ContentView: View {
                         // HStack, not Label: Label pins the icon to the first text line, so it looks small and
                         // off-centre next to a two-line row. Centre it on the whole row instead.
                         HStack(spacing: 10) {
-                            StatusSymbol(name: p.restoreOnly ? "externaldrive" : (p.enabled ? h.symbol : "pause.circle"),
+                            StatusSymbol(name: p.restoreOnly ? "externaldrive" : (p.enabled ? h.symbol : Tone.paused.symbol),
                                          spinning: p.enabled && !p.restoreOnly && h.spins)
                                 .font(.system(size: 19))
                                 .foregroundStyle(p.restoreOnly ? Color.secondary : (dim ? Tone.paused.color : h.color))
@@ -388,7 +388,7 @@ struct StatusCard: View {
         case .ok(let d):
             let msg = lastSuccess?.message ?? ""
             return ("Complete", [rel.localizedString(for: d, relativeTo: Date()), msg, next].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                    "checkmark.circle.fill", Tone.ok.color)
+                    Tone.ok.symbol, Tone.ok.color)
         case .failed(let d, let msg):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
             return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, Tone.headsUp.symbol, Tone.headsUp.color)
@@ -400,12 +400,12 @@ struct StatusCard: View {
         case .cancelled(let d):
             return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), Tone.cancelled.symbol, Tone.cancelled.color)
         case .skipped(let d):
-            return ("Skipped", rel.localizedString(for: d, relativeTo: Date()), "forward.end.circle", Tone.skipped.color)
+            return ("Skipped", rel.localizedString(for: d, relativeTo: Date()), Tone.skipped.symbol, Tone.skipped.color)
         case .overdue(let d):
             return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", Tone.needsYou.symbol, Tone.needsYou.color)
         case .neverRun:
             return plan.enabled ? ("Scheduled", next ?? plan.schedule.summary, Tone.scheduled.symbol, Tone.scheduled.color)
-                                : ("Paused", "Not scheduled. Back up manually, or enable the plan.", "pause.circle", Tone.paused.color)
+                                : ("Paused", "Not scheduled. Back up manually, or enable the plan.", Tone.paused.symbol, Tone.paused.color)
         }
     }
 
@@ -441,10 +441,10 @@ struct RunRow: View {
 
     private var icon: (String, Color) {
         switch r.status {
-        case .success: return ("checkmark.circle.fill", Tone.ok.color)
+        case .success: return (Tone.ok.symbol, Tone.ok.color)
         case .failed: return (Tone.headsUp.symbol, Tone.headsUp.color)
         case .cancelled: return (Tone.cancelled.symbol, Tone.cancelled.color)
-        case .skipped: return ("forward.end.circle", Tone.skipped.color)
+        case .skipped: return (Tone.skipped.symbol, Tone.skipped.color)
         case .running: return ("arrow.triangle.2.circlepath", Tone.busy.color)
         }
     }

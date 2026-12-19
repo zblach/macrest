@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import MacrestCore
 
@@ -48,7 +49,7 @@ enum Tone: CaseIterable {
         // colour: it would make the language vary per machine. Every state also has its own glyph and label,
         // so colour is never the only signal.
         case .scheduled: return .indigo           // nearest adaptive cornflower: a blueprint, nothing yet
-        case .busy: return .blue                  // with the spinning arrows
+        case .busy: return Self.busyColor         // with the spinning arrows
         case .ok: return .green
         case .headsUp: return .orange
         case .needsYou: return .red
@@ -61,16 +62,24 @@ enum Tone: CaseIterable {
     /// triangle = yield, heads-up; square = scheduled; circles = everything routine.
     var symbol: String {
         switch self {
-        case .scheduled: return "calendar"
+        // SF Symbols throughout. Bare glyphs for routine states; only the two alarm states get a shape.
+        case .scheduled: return "calendar.badge.clock"
         case .busy: return "arrow.triangle.2.circlepath"
-        case .ok: return "checkmark.circle.fill"
-        case .headsUp: return StatusSymbol.yield
+        case .ok: return "checkmark"
+        case .headsUp: return StatusSymbol.yield          // no inverted triangle in SF Symbols: composed
         case .needsYou: return "exclamationmark.octagon.fill"
-        case .cancelled: return "xmark.circle.fill"
-        case .paused: return "pause.circle"
-        case .skipped: return "forward.end.circle"
+        case .cancelled: return "xmark"
+        case .paused: return "pause"
+        case .skipped: return "forward.end"
         }
     }
+    /// In progress: yellow in dark mode (10:1), blue in light mode, where system yellow is ~1.3:1 on the sidebar.
+    /// Both are system colours, so Increase Contrast still applies.
+    static let busyColor = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua,
+                                    .accessibilityHighContrastVibrantDark]) != nil ? .systemYellow : .systemBlue
+    })
+
     var label: String {
         switch self {
         case .scheduled: return "Scheduled"
@@ -133,7 +142,7 @@ enum PlanHealth: Equatable {
         case .queued: return "hourglass"
         case .running: return "arrow.triangle.2.circlepath"
         case .stopping: return "stop.circle.fill"
-        case .ok: return "checkmark.circle.fill"
+        case .ok: return Tone.ok.symbol
         case .failed: return Tone.headsUp.symbol
         case .halted: return Tone.needsYou.symbol
         case .cancelled: return Tone.cancelled.symbol

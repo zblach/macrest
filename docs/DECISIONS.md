@@ -229,7 +229,7 @@ Rule: **decouple UI from function.** Nothing that makes backups happen may depen
 
 ## 22. One colour map (Tone), shown in a legend
 Every status surface uses `Tone` (Health.swift); the ⓘ beside "Backups" shows the key. Colours say what to make of it:
-indigo = scheduled, nothing yet · blue + spinning arrows = in progress, macrest is busy · green = OK ·
+indigo = scheduled, nothing yet · yellow (dark) / blue (light) + spinning arrows = in progress, macrest is busy · green = OK ·
 orange = heads-up (one failure, stalled, overrun; usually self-heals) · red = needs you (halted, overdue) ·
 brown = cancelled (stopped mid-run) · secondary label = paused (your choice) · tertiary label = skipped.
 Red is reserved for "won't fix itself"; only red changes the menu bar glyph. `skipped` is its own run status.
@@ -237,8 +237,10 @@ Rules (Apple HIG Color, IBM Carbon status indicators): system colours only, so l
 free; never the user's accent colour (varies per machine); at most five hues plus neutrals; every state has a distinct
 glyph and label, so neutrals are told apart by glyph, not shade. Rejected: yellow for in progress (reads as warning,
 confusable with orange, fails 3:1 on light backgrounds); fixed RGB (cornflower, dark red, light grey).
-Shapes carry meaning too (road-sign logic, `Tone.symbol`): red octagon = needs you (stop), orange inverted triangle =
-heads-up (yield), indigo square calendar = scheduled; routine states are circles.
+Symbols are SF Symbols (`Tone.symbol`). Only the alarms get a shape (road-sign logic): red octagon = needs you (stop),
+orange inverted triangle = heads-up (yield; composed, as SF Symbols has none). Routine states are bare glyphs: checkmark,
+spinning arrows, calendar.badge.clock, xmark, pause, forward.end. In progress is yellow in dark mode and blue in light
+mode (system yellow is ~1.3:1 on a light sidebar); one appearance is ever on screen, so the meaning stays one colour.
 
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
