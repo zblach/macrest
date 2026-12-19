@@ -346,7 +346,7 @@ struct SnapshotBrowser: View {
     }
 }
 
-/// The plan's state at a glance, in colour: scheduled, running, complete, failed, overdue, paused.
+/// The plan's state at a glance, in colour: scheduled, running, complete, failed, stalled, overdue, paused.
 struct StatusCard: View {
     @EnvironmentObject var app: AppState
     let plan: Plan
@@ -375,11 +375,11 @@ struct StatusCard: View {
         case .failed(let d, let msg):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
             return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, "exclamationmark.triangle.fill", .red)
-        case .paused(let d, let msg, let n):
+        case .stalled(let d, let msg, let n):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
-            return ("Paused after \(n) failed runs",
+            return ("Stalled after \(n) failed runs",
                     "Last " + rel.localizedString(for: d, relativeTo: Date()) + " · " + first + " · resumes on its own when a run succeeds",
-                    "pause.circle.fill", .gray)
+                    "exclamationmark.arrow.circlepath", .red)
         case .cancelled(let d):
             return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), "slash.circle", .gray)
         case .overdue(let d):

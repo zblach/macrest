@@ -51,7 +51,7 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
                     self?.toast.begin(title: "Backing up “\(r.title)”") { [weak self] in self?.stop() }
                 },
                 onProgress: { [weak self] p in self?.toast.update(p) })
-            guard let rec = rec else {  // already running, or paused and still unavailable: this tick is skipped
+            guard let rec = rec else {  // already running, or stalled and still unavailable: this tick is skipped
                 let why = runner.quietSkip ?? "\(planID) is still running"
                 FileHandle.standardError.write(Data("\(Date()): skipped, \(why)\n".utf8))
                 NSApp.terminate(nil)
@@ -71,13 +71,13 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
                 Notifier.post("Backups resumed: \(rec.title)", "The backup ran successfully again; scheduled runs are back to normal.")
             }
             linger = 6
-        case .failed where runner.quiet:  // still paused: the pause notification already said so
+        case .failed where runner.quiet:  // still stalled: the stall notification already said so
             toast.dismiss()
         case .failed:
             toast.finish(success: false, title: "Backup failed", detail: firstLine)
-            if runner.transition == .paused {
-                Notifier.post("Backups paused: \(rec.title)",
-                              "\(PausePolicy.threshold) failed runs in a row (\(firstLine)). macrest keeps checking and resumes on its own.")
+            if runner.transition == .stalled {
+                Notifier.post("Backups stalled: \(rec.title)",
+                              "\(StallPolicy.threshold) failed runs in a row (\(firstLine)). macrest keeps checking and resumes on its own.")
             } else {
                 Notifier.post("Backup failed: \(rec.title)", firstLine)
             }

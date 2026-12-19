@@ -1,10 +1,10 @@
 import Foundation
 
-/// A plan pauses itself after repeated failures and resumes on its own. Nothing is stored: "paused" is computed
+/// A plan stalls after repeated failures and resumes on its own. Nothing is stored: "stalled" is computed
 /// from history (N consecutive failed backups since the last success), so it can't drift from the facts.
-/// While paused, scheduled ticks only probe preconditions and stay quiet; the first tick that passes runs a
-/// real backup, and its success ends the pause.
-public enum PausePolicy {
+/// While stalled, scheduled ticks only probe preconditions and stay quiet; the first tick that passes runs a
+/// real backup, and its success ends the stall. ("Paused" is reserved for user intent: a disabled plan.)
+public enum StallPolicy {
     public static let threshold = 3
 
     /// Failed backups since the last success, newest first in `history`. Cancelled runs count neither way.
@@ -20,25 +20,25 @@ public enum PausePolicy {
         return n
     }
 
-    public static func isPaused(_ planID: String, history: [OperationRecord]) -> Bool {
+    public static func isStalled(_ planID: String, history: [OperationRecord]) -> Bool {
         consecutiveFailures(planID: planID, in: history) >= threshold
     }
 
-    public enum Transition: Equatable { case none, paused, resumed }
+    public enum Transition: Equatable { case none, stalled, resumed }
 
-    /// What a finished run did to the pause state.
+    /// What a finished run did to the stall state.
     public static func transition(priorFailures: Int, status: OperationRecord.Status) -> Transition {
-        let wasPaused = priorFailures >= threshold
+        let wasStalled = priorFailures >= threshold
         switch status {
-        case .success: return wasPaused ? .resumed : .none
-        case .failed: return !wasPaused && priorFailures + 1 >= threshold ? .paused : .none
+        case .success: return wasStalled ? .resumed : .none
+        case .failed: return !wasStalled && priorFailures + 1 >= threshold ? .stalled : .none
         default: return .none
         }
     }
 }
 
 /// "Back Up Now" marker. launchd's kickstart can't pass arguments, so the app drops this ephemeral file first;
-/// a run that consumes it is manual: it ignores the pause and always reports its outcome.
+/// a run that consumes it is manual: it ignores a stall and always reports its outcome.
 public enum ManualRun {
     static func url(_ planID: String) -> URL { AppPaths.runDir.appendingPathComponent(planID + ".manual") }
     public static func request(_ planID: String) { FileManager.default.createFile(atPath: url(planID).path, contents: nil) }

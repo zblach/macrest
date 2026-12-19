@@ -217,17 +217,17 @@ check(FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0, hosts: ["new-name"
 check(Preconditions.parseDF("Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s5 100 50 50 50% /System/Volumes/Data\n") == "/System/Volumes/Data", "df mount point")
 check(Preconditions.parseDF("Filesystem 512-blocks Used Available Capacity Mounted on\nhost:/x 100 50 50 50% /Volumes/zfs root\n") == "/Volumes/zfs root", "df mount point with spaces")
 
-// MARK: pause policy
+// MARK: stall policy
 func rec(_ s: OperationRecord.Status, _ plan: String = "p") -> OperationRecord {
     var r = OperationRecord(kind: .backup, planID: plan, repoID: "", title: plan); r.status = s; return r
 }
-check(PausePolicy.consecutiveFailures(planID: "p", in: [rec(.failed), rec(.cancelled), rec(.failed), rec(.success), rec(.failed)]) == 2,
+check(StallPolicy.consecutiveFailures(planID: "p", in: [rec(.failed), rec(.cancelled), rec(.failed), rec(.success), rec(.failed)]) == 2,
       "failures count back to the last success, skipping cancelled")
-check(PausePolicy.consecutiveFailures(planID: "p", in: [rec(.failed, "q"), rec(.failed)]) == 1, "other plans don't count")
-check(PausePolicy.transition(priorFailures: 2, status: .failed) == .paused, "Nth failure pauses")
-check(PausePolicy.transition(priorFailures: 3, status: .failed) == .none, "further failures stay paused, no new transition")
-check(PausePolicy.transition(priorFailures: 3, status: .success) == .resumed, "success resumes")
-check(PausePolicy.transition(priorFailures: 1, status: .success) == .none, "success without pause is no transition")
+check(StallPolicy.consecutiveFailures(planID: "p", in: [rec(.failed, "q"), rec(.failed)]) == 1, "other plans don't count")
+check(StallPolicy.transition(priorFailures: 2, status: .failed) == .stalled, "Nth failure stalls")
+check(StallPolicy.transition(priorFailures: 3, status: .failed) == .none, "further failures stay stalled, no new transition")
+check(StallPolicy.transition(priorFailures: 3, status: .success) == .resumed, "success resumes")
+check(StallPolicy.transition(priorFailures: 1, status: .success) == .none, "success without stall is no transition")
 
 // MARK: pre-start prompt (transport needs a run loop; only the no-answer path is checked here)
 @MainActor func promptTimeout() async -> PreStartPrompt.Answer { await PreStartPrompt.ask(planID: "p", timeout: 0.2) }
@@ -296,15 +296,15 @@ func endToEnd() async {
     _ = await BackupRunner(planID: "usb").run()
     let third = BackupRunner(planID: "usb")
     let r3 = await third.run()
-    check(r3?.status == .failed && third.transition == .paused && !third.quiet, "third failure in a row pauses the plan, loudly")
+    check(r3?.status == .failed && third.transition == .stalled && !third.quiet, "third failure in a row stalls the plan, loudly")
     let fourth = BackupRunner(planID: "usb")
     let r4 = await fourth.run()
-    check(r4 == nil && fourth.quietSkip?.contains("paused") == true, "paused + still unavailable: tick skipped quietly, nothing recorded")
-    check(PausePolicy.consecutiveFailures(planID: "usb", in: History.load()) == 3, "quiet skips are not recorded as failures")
+    check(r4 == nil && fourth.quietSkip?.contains("stalled") == true, "stalled + still unavailable: tick skipped quietly, nothing recorded")
+    check(StallPolicy.consecutiveFailures(planID: "usb", in: History.load()) == 3, "quiet skips are not recorded as failures")
     ManualRun.request("usb")
     let manualRun = BackupRunner(planID: "usb")
     let r5 = await manualRun.run()
-    check(r5?.status == .failed && manualRun.manual && !manualRun.quiet, "Back Up Now ignores the pause and reports")
+    check(r5?.status == .failed && manualRun.manual && !manualRun.quiet, "Back Up Now ignores a stall and reports")
     ConfigStore.save(cfg)
     check(!RunLock.isHeld(AppPaths.lock("e2e")), "lock released after run")
     check(RunFiles.active().isEmpty, "live status removed after run")

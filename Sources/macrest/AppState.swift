@@ -157,8 +157,8 @@ final class AppState: ObservableObject {
             let when = last.end ?? last.start
             switch last.status {
             case .failed:
-                let n = PausePolicy.consecutiveFailures(planID: plan.id, in: history)
-                return n >= PausePolicy.threshold ? .paused(when, last.message, n) : .failed(when, last.message)
+                let n = StallPolicy.consecutiveFailures(planID: plan.id, in: history)
+                return n >= StallPolicy.threshold ? .stalled(when, last.message, n) : .failed(when, last.message)
             case .cancelled: return .cancelled(when)
             case .success:
                 if case .stale(let snap, _)? = fresh { return .overdue(snap) }
@@ -175,7 +175,7 @@ final class AppState: ObservableObject {
 
     var failedPlans: [Plan] {
         config.plans.filter {
-            switch health(of: $0) { case .failed, .paused: return true; default: return false }
+            switch health(of: $0) { case .failed, .stalled: return true; default: return false }
         }
     }
 
