@@ -391,20 +391,20 @@ struct StatusCard: View {
                     "checkmark.circle.fill", Tone.ok.color)
         case .failed(let d, let msg):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
-            return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, "exclamationmark.triangle.fill", Tone.headsUp.color)
+            return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, Tone.headsUp.symbol, Tone.headsUp.color)
         case .halted(let d, let msg, let n):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
             return ("Halted after \(n) failed runs",
                     "Last " + rel.localizedString(for: d, relativeTo: Date()) + " · " + first + " · resumes on its own when a run succeeds",
-                    "exclamationmark.arrow.circlepath", Tone.needsYou.color)
+                    Tone.needsYou.symbol, Tone.needsYou.color)
         case .cancelled(let d):
-            return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), "xmark.circle", Tone.cancelled.color)
+            return ("Cancelled", rel.localizedString(for: d, relativeTo: Date()), Tone.cancelled.symbol, Tone.cancelled.color)
         case .skipped(let d):
             return ("Skipped", rel.localizedString(for: d, relativeTo: Date()), "forward.end.circle", Tone.skipped.color)
         case .overdue(let d):
-            return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", "exclamationmark.triangle", Tone.needsYou.color)
+            return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", Tone.needsYou.symbol, Tone.needsYou.color)
         case .neverRun:
-            return plan.enabled ? ("Scheduled", next ?? plan.schedule.summary, "calendar.badge.clock", Tone.scheduled.color)
+            return plan.enabled ? ("Scheduled", next ?? plan.schedule.summary, Tone.scheduled.symbol, Tone.scheduled.color)
                                 : ("Paused", "Not scheduled. Back up manually, or enable the plan.", "pause.circle", Tone.paused.color)
         }
     }
@@ -442,8 +442,8 @@ struct RunRow: View {
     private var icon: (String, Color) {
         switch r.status {
         case .success: return ("checkmark.circle.fill", Tone.ok.color)
-        case .failed: return ("exclamationmark.triangle.fill", Tone.headsUp.color)
-        case .cancelled: return ("xmark.circle", Tone.cancelled.color)
+        case .failed: return (Tone.headsUp.symbol, Tone.headsUp.color)
+        case .cancelled: return (Tone.cancelled.symbol, Tone.cancelled.color)
         case .skipped: return ("forward.end.circle", Tone.skipped.color)
         case .running: return ("arrow.triangle.2.circlepath", Tone.busy.color)
         }

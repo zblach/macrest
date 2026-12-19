@@ -57,6 +57,20 @@ enum Tone: CaseIterable {
         case .skipped: return Color(nsColor: .tertiaryLabelColor)
         }
     }
+    /// Shape carries the meaning as well as colour (road-sign logic): octagon = stop, needs you; inverted
+    /// triangle = yield, heads-up; square = scheduled; circles = everything routine.
+    var symbol: String {
+        switch self {
+        case .scheduled: return "calendar"
+        case .busy: return "arrow.triangle.2.circlepath"
+        case .ok: return "checkmark.circle.fill"
+        case .headsUp: return StatusSymbol.yield
+        case .needsYou: return "exclamationmark.octagon.fill"
+        case .cancelled: return "xmark.circle.fill"
+        case .paused: return "pause.circle"
+        case .skipped: return "forward.end.circle"
+        }
+    }
     var label: String {
         switch self {
         case .scheduled: return "Scheduled"
@@ -115,16 +129,16 @@ enum PlanHealth: Equatable {
     }
     var symbol: String {
         switch self {
-        case .neverRun: return "calendar.badge.clock"
+        case .neverRun: return Tone.scheduled.symbol
         case .queued: return "hourglass"
         case .running: return "arrow.triangle.2.circlepath"
         case .stopping: return "stop.circle.fill"
         case .ok: return "checkmark.circle.fill"
-        case .failed: return "exclamationmark.triangle.fill"
-        case .halted: return "exclamationmark.arrow.circlepath"
-        case .cancelled: return "xmark.circle"
-        case .skipped: return "forward.end.circle"
-        case .overdue: return "exclamationmark.triangle"
+        case .failed: return Tone.headsUp.symbol
+        case .halted: return Tone.needsYou.symbol
+        case .cancelled: return Tone.cancelled.symbol
+        case .skipped: return Tone.skipped.symbol
+        case .overdue: return Tone.needsYou.symbol
         }
     }
     var tone: Tone {
@@ -149,7 +163,7 @@ struct LegendView: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Tone.allCases, id: \.self) { t in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Circle().fill(t.color).frame(width: 10, height: 10)
+                    StatusSymbol(name: t.symbol).foregroundStyle(t.color).frame(width: 18)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(t.label).font(.callout.weight(.semibold))
                         Text(t.meaning).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -165,11 +179,30 @@ struct LegendView: View {
 /// An SF Symbol that turns continuously while `spinning` (used for "running"). One implementation for every
 /// place a run state is shown, so they stay in step. SwiftUI's own `.rotate` effect needs macOS 15.
 struct StatusSymbol: View {
+    /// Not an SF Symbol: an inverted (yield) triangle with "!", drawn from two symbols.
+    static let yield = "macrest.yield"
     let name: String
     var spinning = false
 
     var body: some View {
-        if spinning { Spinner(name: name) } else { Image(systemName: name) }
+        if name == Self.yield { Yield() }
+        else if spinning { Spinner(name: name) }
+        else { Image(systemName: name) }
+    }
+
+    private struct Yield: View {
+        var body: some View {
+            Image(systemName: "triangle.fill")
+                .rotationEffect(.degrees(180))
+                .overlay(alignment: .center) {
+                    // Inherits the surrounding font size; sits in the wide (upper) part of the triangle.
+                    Image(systemName: "exclamationmark")
+                        .fontWeight(.black)
+                        .scaleEffect(0.5)
+                        .offset(y: -0.12 * 18)
+                        .foregroundStyle(.background)
+                }
+        }
     }
 
     private struct Spinner: View {
