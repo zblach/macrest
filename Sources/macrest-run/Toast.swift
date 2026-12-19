@@ -58,6 +58,8 @@ struct ToastView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+            // Fixed-width panel: without this the content is centred and the slack splits into gaps on both sides.
+            Spacer(minLength: 0)
             if model.phase == .running && model.cancellable {
                 Button { model.onCancel?() } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 15))

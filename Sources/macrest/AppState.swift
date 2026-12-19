@@ -91,7 +91,7 @@ final class AppState: ObservableObject {
     /// Installs/updates one LaunchAgent per plan. launchd owns the clock.
     func syncAgents() {
         // A custom data home means demo/test data: never touch the real launchd agents.
-        if let h = ProcessInfo.processInfo.environment["MACREST_HOME"], !h.isEmpty {
+        if demoHome != nil {
             syncErrors = ["Demo data (MACREST_HOME is set): schedules are inactive and launchd is untouched."]
             return
         }
@@ -320,7 +320,24 @@ final class AppState: ObservableObject {
 
     // MARK: backups (delegated to launchd / macrest-run)
 
+    /// Set when running against demo/test data (`MACREST_HOME`): launchd is never touched.
+    private var demoHome: String? {
+        ProcessInfo.processInfo.environment["MACREST_HOME"].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     func backupNow(_ plan: Plan) {
+        // launchd jobs don't inherit MACREST_HOME, so in demo mode a kickstart would run against the real
+        // config (or a stale agent). Run the bundled runner directly with the demo home instead.
+        if let home = demoHome {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: runnerPath)
+            p.arguments = ["run", plan.id]
+            var env = ProcessInfo.processInfo.environment
+            env["MACREST_HOME"] = home
+            p.environment = env
+            do { try p.run() } catch { alert = "Could not start the backup: \(error.localizedDescription)" }
+            return
+        }
         if let err = LaunchAgent.kickstart(plan) { alert = "Could not start the backup: \(err)" }
     }
 
