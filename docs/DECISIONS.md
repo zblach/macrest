@@ -219,6 +219,14 @@ Rule: **decouple UI from function.** Nothing that makes backups happen may depen
 - **The runner never waits on the UI past a timeout.** No app, no answer, or Focus all mean "run on schedule".
 - Consequence for testing: the UI is a function of store fixtures (DemoSeed); runner decisions are tested headless.
 
+## 21. Vocabulary for things going wrong (designed; stalled not built)
+- **Paused**: user intent only (a disabled plan, a user switch). Never set by macrest itself.
+- **Halted**: N (3) consecutive failed runs; computed from history, quiet probing, auto-resumes (see 20).
+- **Stalled**: a live run making no progress (bytes done unchanged for about 10 min), e.g. a dead NFS mount or link.
+  A live state with one notification per run, never a history outcome; the user decides whether to stop it.
+- **Overrun**: a run outlasting its schedule period (built). A projected collision (now + restic ETA past the next
+  slot, once past ~5 min or 10%) is an early overrun warning, not a stall.
+
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
 Snapshots tab shows restic's raw `exit_error` JSON line under the real error; show only the human message.
