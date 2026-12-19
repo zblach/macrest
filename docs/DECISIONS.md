@@ -229,11 +229,14 @@ Rule: **decouple UI from function.** Nothing that makes backups happen may depen
 
 ## 22. One colour map (Tone), shown in a legend
 Every status surface uses `Tone` (Health.swift); the ⓘ beside "Backups" shows the key. Colours say what to make of it:
-cornflower = scheduled, nothing yet · yellow + spinning arrows = in progress, macrest is busy · green = OK ·
+indigo = scheduled, nothing yet · blue + spinning arrows = in progress, macrest is busy · green = OK ·
 orange = heads-up (one failure, stalled, overrun; usually self-heals) · red = needs you (halted, overdue) ·
-dark red = cancelled (stopped mid-run) · grey = paused (your choice) · light grey = skipped (deliberately not started).
-Red is reserved for "won't fix itself"; only red changes the menu bar glyph. Greys are kept to two, distinct in value,
-because subtle shades read as "disabled". `skipped` is its own run status, separate from `cancelled`.
+brown = cancelled (stopped mid-run) · secondary label = paused (your choice) · tertiary label = skipped.
+Red is reserved for "won't fix itself"; only red changes the menu bar glyph. `skipped` is its own run status.
+Rules (Apple HIG Color, IBM Carbon status indicators): system colours only, so light/dark/Increase Contrast variants come
+free; never the user's accent colour (varies per machine); at most five hues plus neutrals; every state has a distinct
+glyph and label, so neutrals are told apart by glyph, not shade. Rejected: yellow for in progress (reads as warning,
+confusable with orange, fails 3:1 on light backgrounds); fixed RGB (cornflower, dark red, light grey).
 
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).

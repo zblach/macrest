@@ -44,14 +44,17 @@ enum Tone: CaseIterable {
 
     var color: Color {
         switch self {
-        case .scheduled: return Color(red: 0.39, green: 0.58, blue: 0.93)  // cornflower: a blueprint, nothing yet
-        case .busy: return .yellow
+        // System colours only: each adapts to light, dark and Increase Contrast (HIG). Never the user's accent
+        // colour: it would make the language vary per machine. Every state also has its own glyph and label,
+        // so colour is never the only signal.
+        case .scheduled: return .indigo           // nearest adaptive cornflower: a blueprint, nothing yet
+        case .busy: return .blue                  // with the spinning arrows
         case .ok: return .green
         case .headsUp: return .orange
         case .needsYou: return .red
-        case .cancelled: return Color(red: 0.55, green: 0.10, blue: 0.10)  // dark red
-        case .paused: return .gray
-        case .skipped: return Color(white: 0.72)                         // light grey
+        case .cancelled: return .brown            // adaptive "dark red"; red stays reserved for needs-you
+        case .paused: return Color(nsColor: .secondaryLabelColor)
+        case .skipped: return Color(nsColor: .tertiaryLabelColor)
         }
     }
     var label: String {
