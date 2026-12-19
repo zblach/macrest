@@ -12,8 +12,15 @@ if args.count >= 3, args[1] == "seed-demo" {  // UI fixture: macrest-run seed-de
     print("Seeded demo data in \(args[2]). Run the app with MACREST_HOME=\(args[2])")
     exit(0)
 }
+if args.count >= 3, args[1] == "preflight" {  // the preamble without restic: macrest-run preflight <plan>
+    let id = args[2]
+    Task { @MainActor in
+        exit(await BackupRunner.preflight(planID: id) { print($0); fflush(stdout) })
+    }
+    dispatchMain()
+}
 guard args.count >= 3, args[1] == "run" else {
-    FileHandle.standardError.write(Data("usage: macrest-run run <plan>\n".utf8))
+    FileHandle.standardError.write(Data("usage: macrest-run run|preflight <plan>\n".utf8))
     exit(64)
 }
 let planID = args[2]
@@ -71,15 +78,16 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
                 Notifier.post("Backups resumed: \(rec.title)", "The backup ran successfully again; scheduled runs are back to normal.")
             }
             linger = 6
-        case .failed where runner.quiet:  // still halted: the halt notification already said so
+        case .failed where runner.quiet, .couldntStart where runner.quiet:  // still halted: the halt notification said so
             toast.dismiss()
-        case .failed:
-            toast.finish(success: false, title: "Backup failed", detail: firstLine)
+        case .failed, .couldntStart:
+            let what = rec.status == .failed ? "Backup failed" : "Backup couldn’t start"
+            toast.finish(success: false, title: what, detail: firstLine)
             if runner.transition == .halted {
                 Notifier.post("Backups halted: \(rec.title)",
-                              "\(HaltPolicy.threshold) failed runs in a row (\(firstLine)). macrest keeps checking and resumes on its own.")
+                              "\(HaltPolicy.threshold) runs in a row failed or couldn’t start (\(firstLine)). macrest keeps checking and resumes on its own.")
             } else {
-                Notifier.post("Backup failed: \(rec.title)", firstLine)
+                Notifier.post("\(what): \(rec.title)", firstLine)
             }
             linger = 11
         case .cancelled, .skipped:

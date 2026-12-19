@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Hosted macOS runners ship Xcode, so no VM image is needed here. Pin to a numbered image
+    # (e.g. macos-26) once one carries the Xcode we target; macos-latest can lag the newest SDK.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Build (all targets)
+        run: swift build
+
+      - name: Selfcheck
+        run: swift run selfcheck
+
+      - name: Unit tests
+        run: swift test

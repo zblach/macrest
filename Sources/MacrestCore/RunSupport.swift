@@ -33,6 +33,8 @@ public struct RunStatus: Codable, Equatable {
     public var stopping: Bool
     /// Set when the run outlasted its schedule period (the next scheduled run would have been skipped).
     public var overranAt: Date?
+    /// What an active run is doing within its phase, e.g. "Preflight · running setup"; nil once restic runs.
+    public var step: String?
     public init(opID: UUID, planID: String, pid: Int32, start: Date, progress: BackupProgress? = nil, stopping: Bool = false) {
         self.opID = opID; self.planID = planID; self.pid = pid; self.start = start
         self.progress = progress; self.stopping = stopping

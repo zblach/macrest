@@ -156,9 +156,10 @@ final class AppState: ObservableObject {
         if let last = history.first(where: { $0.planID == plan.id && $0.kind == .backup && $0.status != .running }) {
             let when = last.end ?? last.start
             switch last.status {
-            case .failed:
+            case .failed, .couldntStart:
                 let n = HaltPolicy.consecutiveFailures(planID: plan.id, in: history)
-                return n >= HaltPolicy.threshold ? .halted(when, last.message, n) : .failed(when, last.message)
+                if n >= HaltPolicy.threshold { return .halted(when, last.message, n) }
+                return last.status == .failed ? .failed(when, last.message) : .couldntStart(when, last.message)
             case .cancelled: return .cancelled(when)
             case .skipped: return .skipped(when)
             case .success:
@@ -176,7 +177,7 @@ final class AppState: ObservableObject {
 
     var failedPlans: [Plan] {
         config.plans.filter {
-            switch health(of: $0) { case .failed, .halted: return true; default: return false }
+            switch health(of: $0) { case .failed, .couldntStart, .halted: return true; default: return false }
         }
     }
 
@@ -187,7 +188,7 @@ final class AppState: ObservableObject {
     var lastRunSummary: String {
         guard let r = history.first(where: { $0.kind == .backup && $0.status != .running }) else { return "No backups yet" }
         let when = RelativeDateTimeFormatter().localizedString(for: r.end ?? r.start, relativeTo: Date())
-        return "Last backup: “\(r.title)” \(when)" + (r.status == .success ? "" : " (\(r.status.rawValue))")
+        return "Last backup: “\(r.title)” \(when)" + (r.status == .success ? "" : " (\(r.status == .couldntStart ? "couldn’t start" : r.status.rawValue))")
     }
 
     // MARK: repository access
@@ -258,6 +259,21 @@ final class AppState: ObservableObject {
     func probe(_ repo: Repo, _ stored: StoredSecrets) async -> ProbeResult {
         guard let r = try? restic() else { return .failed("restic not found") }
         return await r.probe(repo: repo, stored: stored)
+    }
+
+    /// Setup, preflight checks and teardown for an (unsaved) plan from the editor. nil when it would start.
+    func preflight(_ plan: Plan, _ stored: StoredSecrets, step: (Preflight.Step) -> Void) async -> String? {
+        guard let r = try? restic() else { return "restic not found" }
+        var problem: String?
+        do {
+            if !plan.setupCommand.trimmingCharacters(in: .whitespaces).isEmpty { step(.setup) }
+            try await Preflight.setup(plan)
+            problem = await Preflight.checks(plan, restic: r, stored: stored, includeSources: false, step: step)
+        } catch {
+            problem = error.localizedDescription
+        }
+        if let note = await Preflight.teardown(plan) { problem = problem.map { $0 + " · " + note } ?? note }
+        return problem
     }
 
     func initRepo(_ repo: Repo, _ stored: StoredSecrets) async throws {

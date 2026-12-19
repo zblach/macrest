@@ -11,13 +11,15 @@ public struct ResticError: LocalizedError {
 public struct ResticResult { public let status: Int32; public let stderr: String }
 
 public final class ResticJob {
-    fileprivate var process: Process?
+    /// The child to terminate on Stop: restic, or a setup command while preflight runs.
+    var process: Process?
     public private(set) var cancelled = false
     public init() {}
     public func cancel() { cancelled = true; process?.terminate() }
 }
 
-final class Locked<T> {
+/// All access goes through `with`, under the lock, so it is safe to share across threads.
+final class Locked<T>: @unchecked Sendable {
     private var v: T
     private let l = NSLock()
     init(_ v: T) { self.v = v }
@@ -170,6 +172,11 @@ public struct Restic {
         p.standardOutput = out; p.standardError = err
         p.standardInput = FileHandle.nullDevice
         job?.process = p
+        // Not waitUntilExit: it spins the current thread's run loop, and after the awaits below this task may resume on
+        // another cooperative thread than the one that launched restic, so the exit is never seen (a hang). The stream
+        // buffers the status, so an exit before we wait is not lost.
+        let (exits, exited) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        p.terminationHandler = { exited.yield($0.terminationStatus); exited.finish() }
         try p.run()
 
         let errTask = Task.detached { () -> String in
@@ -184,8 +191,9 @@ public struct Restic {
         }
         do { for try await line in out.fileHandleForReading.bytes.lines { onStdout(line) } } catch {}
         let stderr = await errTask.value
-        p.waitUntilExit()
-        return ResticResult(status: p.terminationStatus, stderr: stderr)
+        var status: Int32 = -1
+        for await s in exits { status = s }
+        return ResticResult(status: status, stderr: stderr)
     }
 
     static func fail(_ r: ResticResult, _ what: String) -> ResticError {
@@ -202,9 +210,9 @@ public struct Restic {
         return buf.with { $0.joined(separator: "\n") }
     }
 
-    public func probe(repo: Repo, stored: StoredSecrets? = nil) async -> ProbeResult {
+    public func probe(repo: Repo, stored: StoredSecrets? = nil, job: ResticJob? = nil) async -> ProbeResult {
         do {
-            let r = try await run(["cat", "config"], repo: repo, stored: stored)
+            let r = try await run(["cat", "config"], repo: repo, stored: stored, job: job)
             if r.status == 0 { return .ok }
             let e = r.stderr
             if e.contains("Is there a repository") || e.contains("unable to open config file") { return .notInitialized }

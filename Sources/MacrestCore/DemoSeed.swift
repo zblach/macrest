@@ -40,6 +40,15 @@ public enum DemoSeed {
                          schedule: Schedule(kind: .daily, hour: 3, minute: 30, weekdays: [1, 3, 5]))
         let running = Plan(id: "demo-running", repo: Repo(uri: dir + "/repos/running", password: pw), paths: ["/tmp/demo-src/media"],
                            schedule: Schedule(kind: .daily, hour: 1, minute: 0))
+        // A pool behind a setup command (DECISIONS 23). The "mounter" is a stub in the demo dir, never the real
+        // anylinuxfs: mount reports a missing pool, so preflight stops and the run couldn't start.
+        let mounter = bin + "/demo-mount"
+        try? "#!/bin/sh\n# macrest demo stub: stands in for a mount helper\ncase \"$1\" in\n  mount) echo \"zpool demo-tank: no such pool (is the disk attached?)\" >&2; exit 1 ;;\n  *) exit 0 ;;\nesac\n"
+            .write(toFile: mounter, atomically: true, encoding: .utf8)
+        chmod(mounter, 0o755)
+        let pool = Plan(id: "demo-pool", repo: Repo(uri: "/Volumes/DEMO-POOL/restic", password: pw), paths: ["/tmp/demo-src/projects"],
+                        schedule: Schedule(kind: .daily, hour: 4, minute: 0),
+                        setupCommand: "\(mounter) mount demo-tank", setupTimeout: 90, teardownCommand: "\(mounter) unmount demo-tank")
 
         var cfg = Config()
         cfg.plans = [
@@ -51,6 +60,7 @@ public enum DemoSeed {
             Plan(id: "demo-notes", repo: docs, paths: ["/tmp/demo-src/notes"], schedule: Schedule(kind: .daily, hour: 2, minute: 0)),
             sched,
             running,
+            pool,
             Plan(id: "demo-archive", repo: archive, enabled: false, restoreOnly: true),
         ]
         ConfigStore.save(cfg)
@@ -100,12 +110,15 @@ public enum DemoSeed {
         run(l, 45 * min, dur: 9, .failed, locked, stderr: locked)
         run(l, 35 * min, dur: 9, .failed, "Attempt 2 of 3 · " + locked, stderr: locked)
 
-        // demo-usb: runs every 6 h; the drive is unplugged for two days (quiet skips); a prune that fails.
+        // demo-usb: runs every 6 h; the drive is unplugged for two days (couldn't start, halted, then resumed);
+        // one run skipped at the prompt; a prune that fails.
         let s = plans[1]
         for i in stride(from: 20, through: 0, by: -1) {
             let ago = Double(i) * 6 * hour + 20 * min
             if (8...15).contains(i) {
-                run(s, ago, dur: 0, .skipped, "Skipped: /Volumes/DEMO-USB is not mounted")
+                run(s, ago, dur: 0, .couldntStart, "Destination /Volumes/DEMO-USB/restic does not exist. Is /Volumes/DEMO-USB mounted?")
+            } else if i == 17 {
+                run(s, ago, dur: 0, .skipped, "Skipped at the pre-start prompt")
             } else if i == 4 {
                 run(s, ago, dur: 41, .success, added(i) + " · prune failed: unable to create lock in backend: repository is already locked")
             } else {
@@ -132,6 +145,10 @@ public enum DemoSeed {
         for d in stride(from: 13, through: 0, by: -1) { run(dd, Double(d) * day + 3 * hour, dur: 14, .success, added(d)) }
 
         // demo-scheduled: enabled, never run -> the blue "Scheduled" card with its next run time (no history rows).
+
+        // demo-pool: healthy nights, then last night's setup couldn't find the pool.
+        for d in stride(from: 6, through: 1, by: -1) { run(pool, Double(d) * day + 10 * hour, dur: 300, .success, added(d)) }
+        run(pool, 10 * hour, dur: 2, .couldntStart, "Setup failed (exit 1): zpool demo-tank: no such pool (is the disk attached?)")
 
         // demo-running: a few healthy nights, then a backup in progress right now.
         for d in stride(from: 5, through: 0, by: -1) { run(running, Double(d) * day + 23 * hour, dur: 600, .success, added(d)) }

@@ -228,6 +228,54 @@ check(HaltPolicy.transition(priorFailures: 2, status: .failed) == .halted, "Nth 
 check(HaltPolicy.transition(priorFailures: 3, status: .failed) == .none, "further failures stay halted, no new transition")
 check(HaltPolicy.transition(priorFailures: 3, status: .success) == .resumed, "success resumes")
 check(HaltPolicy.transition(priorFailures: 1, status: .success) == .none, "success without halt is no transition")
+check(HaltPolicy.consecutiveFailures(planID: "p", in: [rec(.couldntStart), rec(.skipped), rec(.failed), rec(.success)]) == 2,
+      "couldn't start counts toward a halt like a failure; skipped doesn't")
+check(HaltPolicy.transition(priorFailures: 2, status: .couldntStart) == .halted, "Nth couldn't-start halts")
+check(OperationRecord.Status(rawValue: "couldnt_start") == .couldntStart, "couldn't start is stored as couldnt_start")
+
+// MARK: preflight (DECISIONS 23)
+let hooked = Plan(id: "h", paths: ["/x"], setupCommand: "mount-it", setupTimeout: 45, teardownCommand: "unmount-it")
+let hookedJSON = try! JSONEncoder().encode(hooked)
+check((try? JSONDecoder().decode(Plan.self, from: hookedJSON)) == hooked, "setup, timeout and teardown survive save and load")
+let oldPlan = try? JSONDecoder().decode(Plan.self, from: Data(#"{"id":"old"}"#.utf8))
+check(oldPlan?.setupCommand == "" && oldPlan?.setupTimeout == Plan.defaultSetupTimeout && oldPlan?.teardownCommand == "",
+      "plans saved before hooks load with none")
+check(Endpoint.of("sftp:user@nas.example:/tank/restic") == .init(host: "nas.example", port: 22), "sftp short form")
+check(Endpoint.of("sftp:nas:/tank") == .init(host: "nas", port: 22), "sftp without user")
+check(Endpoint.of("sftp://user@nas.example:2222//tank") == .init(host: "nas.example", port: 2222), "sftp URL with port")
+check(Endpoint.of("rest:https://user:pw@backup.example/repo") == .init(host: "backup.example", port: 443), "rest https")
+check(Endpoint.of("rest:http://10.0.0.5:8000/") == .init(host: "10.0.0.5", port: 8000), "rest http with port")
+check(Endpoint.of("s3:s3.amazonaws.com/bucket") == .init(host: "s3.amazonaws.com", port: 443), "s3 without scheme")
+check(Endpoint.of("s3:http://minio.local:9000/bucket") == .init(host: "minio.local", port: 9000), "s3 with scheme and port")
+check(Endpoint.of("b2:bucket:path") == nil && Endpoint.of("/Volumes/x/restic") == nil && Endpoint.of("rclone:r:p") == nil,
+      "no endpoint for b2, local paths or rclone")
+let sshCfg = home + "/ssh_config"
+try? "Host nas\n  HostName 10.0.0.5\n  Port 2222\nHost hop\n  HostName 10.0.0.6\n  ProxyJump bastion\n".write(toFile: sshCfg, atomically: true, encoding: .utf8)
+check(Endpoint.target(for: Repo(uri: "sftp:user@nas:/tank"), sshConfig: sshCfg) == .init(host: "10.0.0.5", port: 2222),
+      "sftp alias resolved through ssh config")
+check(Endpoint.target(for: Repo(uri: "sftp:hop:/tank"), sshConfig: sshCfg) == nil, "proxied sftp host is left to restic")
+check(Endpoint.target(for: Repo(uri: "sftp:nas:/tank", flags: ["-o", "sftp.command=ssh nas -s sftp"]), sshConfig: sshCfg) == nil,
+      "custom sftp flags are left to restic")
+check(Endpoint.target(for: Repo(uri: "sftp://nas:2200//tank"), sshConfig: sshCfg) == .init(host: "10.0.0.5", port: 2200),
+      "an explicit port in the URI wins over ssh config")
+check(Endpoint.parseSSHConfig("hostname h\nport 22\nproxyjump none\nproxycommand none\n")! == ("h", 22, false), "ssh -G parse")
+check(Preflight.sourceProblem(["/nonexistent-macrest-source"])?.contains("does not exist") == true, "missing source reported")
+check(Preflight.sourceProblem(["/tmp"]) == nil, "readable source passes")
+func hookChecks() async {
+    let ok = await Hook.run("true", timeout: 5)
+    check(ok == .ok, "hook exit 0 is ok")
+    let bad = await Hook.run("echo nope >&2; exit 3", timeout: 5)
+    check(bad == .failed(3, "nope"), "hook failure keeps exit code and output")
+    let t0 = Date()
+    if case .timedOut = await Hook.run("sleep 30", timeout: 0.5) {} else { check(false, "hook times out") }
+    check(Date().timeIntervalSince(t0) < 5, "hook timeout is enforced")
+    let t1 = Date()
+    let bg = await Hook.run("sleep 30 & echo started", timeout: 10)
+    check(bg == .ok && Date().timeIntervalSince(t1) < 5, "a hook that leaves a background process returns at once")
+    let envd = await Hook.run("test \"$MACREST_PLAN\" = p1", timeout: 5, env: ["MACREST_PLAN": "p1"])
+    check(envd == .ok, "hook gets plan env")
+}
+await hookChecks()
 
 // MARK: pre-start prompt (transport needs a run loop; only the no-answer path is checked here)
 @MainActor func promptTimeout() async -> PreStartPrompt.Answer { await PreStartPrompt.ask(planID: "p", timeout: 0.2) }
@@ -288,15 +336,56 @@ func endToEnd() async {
     check(argv.contains("--host \(HostIdentity.current().name)"), "backup pins --host to the install identity")
     check(argv.contains("--exclude-caches") && !argv.contains("--one-file-system"), "exclude-caches on, one-file-system off by default")
 
+    // Setup and teardown around a run; restic only starts once setup succeeded.
+    let marks = home + "/hook-marks.txt"
+    var hooks = cfg
+    hooks.plans = [Plan(id: "hooked", repo: dest, paths: [home],
+                        setupCommand: "echo setup:$MACREST_PLAN >> \(marks)", teardownCommand: "echo teardown >> \(marks)"),
+                   Plan(id: "nosetup", repo: dest, paths: [home],
+                        setupCommand: "echo pool missing >&2; exit 1", teardownCommand: "echo teardown-after-fail >> \(marks)")]
+    ConfigStore.save(hooks)
+    let okHooked = await BackupRunner(planID: "hooked").run()
+    let marked = (try? String(contentsOfFile: marks, encoding: .utf8)) ?? ""
+    check(okHooked?.status == .success && marked == "setup:hooked\nteardown\n", "setup runs before the backup, teardown after (\(marked))")
+    try? FileManager.default.removeItem(atPath: home + "/restic-args.txt")
+    let noStart = await BackupRunner(planID: "nosetup").run()
+    check(noStart?.status == .couldntStart && noStart?.message.contains("Setup failed (exit 1): pool missing") == true,
+          "failed setup: couldn't start, with the command's reason (\(noStart?.message ?? ""))")
+    check(!FileManager.default.fileExists(atPath: home + "/restic-args.txt"), "restic never runs after a failed setup")
+    check(((try? String(contentsOfFile: marks, encoding: .utf8)) ?? "").contains("teardown-after-fail"), "teardown runs after a failed setup too")
+    // Stop while setup runs (a slow microVM boot): cancelled, promptly, and teardown still runs.
+    let stopMark = home + "/stop-mark.txt"
+    var slow = hooks
+    slow.plans = [Plan(id: "slow", repo: dest, paths: [home], setupCommand: "sleep 30", teardownCommand: "touch \(stopMark)")]
+    ConfigStore.save(slow)
+    let slowRunner = BackupRunner(planID: "slow")
+    Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        slowRunner.requestStop()
+    }
+    let stopT0 = Date()
+    let stopped = await slowRunner.run()
+    check(stopped?.status == .cancelled && Date().timeIntervalSince(stopT0) < 5, "Stop during setup cancels promptly (\(String(describing: stopped?.status)))")
+    check(FileManager.default.fileExists(atPath: stopMark), "teardown runs after a stop during setup")
+    ConfigStore.save(hooks)
+
+    var pfOut: [String] = []
+    let pfOK = await BackupRunner.preflight(planID: "hooked") { pfOut.append($0) }
+    check(pfOK == 0 && pfOut.last == "Ready" && pfOut.contains(Preflight.Step.setup.label), "preflight subcommand passes (\(pfOut))")
+    pfOut = []
+    let pfBad = await BackupRunner.preflight(planID: "nosetup") { pfOut.append($0) }
+    check(pfBad == 1 && pfOut.last?.hasPrefix("Couldn’t start · Setup failed") == true, "preflight subcommand reports couldn't start (\(pfOut))")
+    check(HaltPolicy.consecutiveFailures(planID: "nosetup", in: History.load()) == 1, "preflight subcommand records nothing")
+
     var gone = cfg; gone.plans = [Plan(id: "usb", repo: Repo(uri: "/Volumes/macrest-selfcheck-absent/repo", password: .none), paths: [home])]
     ConfigStore.save(gone)
     let unmounted = await BackupRunner(planID: "usb").run()
-    check(unmounted?.status == .failed && unmounted?.message.contains("Is /Volumes/macrest-selfcheck-absent mounted") == true,
-          "unmounted /Volumes destination fails before restic (\(unmounted?.message ?? ""))")
+    check(unmounted?.status == .couldntStart && unmounted?.message.contains("Is /Volumes/macrest-selfcheck-absent mounted") == true,
+          "unmounted /Volumes destination: couldn't start, before restic (\(unmounted?.message ?? ""))")
     _ = await BackupRunner(planID: "usb").run()
     let third = BackupRunner(planID: "usb")
     let r3 = await third.run()
-    check(r3?.status == .failed && third.transition == .halted && !third.quiet, "third failure in a row halts the plan, loudly")
+    check(r3?.status == .couldntStart && third.transition == .halted && !third.quiet, "third couldn't-start in a row halts the plan, loudly")
     let fourth = BackupRunner(planID: "usb")
     let r4 = await fourth.run()
     check(r4 == nil && fourth.quietSkip?.contains("halted") == true, "halted + still unavailable: tick skipped quietly, nothing recorded")
@@ -304,7 +393,7 @@ func endToEnd() async {
     ManualRun.request("usb")
     let manualRun = BackupRunner(planID: "usb")
     let r5 = await manualRun.run()
-    check(r5?.status == .failed && manualRun.manual && !manualRun.quiet, "Back Up Now ignores a halt and reports")
+    check(r5?.status == .couldntStart && manualRun.manual && !manualRun.quiet, "Back Up Now ignores a halt and reports")
     ConfigStore.save(cfg)
     check(!RunLock.isHeld(AppPaths.lock("e2e")), "lock released after run")
     check(RunFiles.active().isEmpty, "live status removed after run")
@@ -324,8 +413,10 @@ await endToEnd()
 let demoHome = home + "-demo"
 DemoSeed.write(to: demoHome, liveRun: false)
 let demoRuns = History.load(limit: 1000)
-check(demoRuns.count == 120, "demo history seeded (\(demoRuns.count) rows)")
-check(Set(demoRuns.map(\.status)) == [.success, .failed, .cancelled, .skipped], "demo covers success, failure, skipped and cancelled")
+check(demoRuns.count == 127, "demo history seeded (\(demoRuns.count) rows)")
+check(Set(demoRuns.map(\.status)) == [.success, .failed, .couldntStart, .cancelled, .skipped],
+      "demo covers success, failure, couldn't start, skipped and cancelled")
+check(ConfigStore.load().plans.contains { !$0.setupCommand.isEmpty }, "demo config includes a plan with a setup command")
 check(ConfigStore.load().plans.contains { $0.restoreOnly }, "demo config includes a restore-only plan")
 setenv("MACREST_HOME", home, 1)
 try? FileManager.default.removeItem(atPath: demoHome)

@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        if let a = DemoLaunch.appearance { NSApp.appearance = NSAppearance(named: a) }
     }
     /// Stay resident in the menu bar as a status item while the app is open.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

@@ -31,7 +31,7 @@ public enum Preconditions {
             let out = Pipe()
             p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
             let done = Locked(false)
-            func finish(_ r: Probe) {
+            @Sendable func finish(_ r: Probe) {
                 if done.with({ d -> Bool in defer { d = true }; return d }) { return }
                 cont.resume(returning: r)
             }

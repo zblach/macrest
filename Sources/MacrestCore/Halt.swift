@@ -7,12 +7,13 @@ import Foundation
 public enum HaltPolicy {
     public static let threshold = 3
 
-    /// Failed backups since the last success, newest first in `history`. Cancelled runs count neither way.
+    /// Failed (or couldn't-start) backups since the last success, newest first in `history`. Cancelled and skipped
+    /// runs count neither way.
     public static func consecutiveFailures(planID: String, in history: [OperationRecord]) -> Int {
         var n = 0
         for r in history where r.planID == planID && r.kind == .backup {
             switch r.status {
-            case .failed: n += 1
+            case .failed, .couldntStart: n += 1
             case .success: return n
             case .cancelled, .skipped, .running: continue
             }
@@ -31,7 +32,7 @@ public enum HaltPolicy {
         let wasHalted = priorFailures >= threshold
         switch status {
         case .success: return wasHalted ? .resumed : .none
-        case .failed: return !wasHalted && priorFailures + 1 >= threshold ? .halted : .none
+        case .failed, .couldntStart: return !wasHalted && priorFailures + 1 >= threshold ? .halted : .none
         default: return .none
         }
     }

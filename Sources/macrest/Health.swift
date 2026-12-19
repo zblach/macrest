@@ -97,9 +97,9 @@ enum Tone: CaseIterable {
         case .scheduled: return "Set up and waiting for its first run."
         case .busy: return "macrest is working on it right now."
         case .ok: return "Last run succeeded and the snapshot is recent."
-        case .headsUp: return "Something went wrong once, or a run is stalled or overrunning. Usually fixes itself."
-        case .needsYou: return "Halted after repeated failures, or overdue: no recent snapshot. Won’t fix itself."
-        case .cancelled: return "A run was stopped before it finished."
+        case .headsUp: return "A run failed or couldn’t start (its reason is shown), or is stalled or overrunning. Usually fixes itself."
+        case .needsYou: return "Halted after runs kept failing or couldn’t start, or overdue: no recent snapshot. Won’t fix itself."
+        case .cancelled: return "You stopped it."
         case .paused: return "Turned off by you."
         case .skipped: return "A run was deliberately not started."
         }
@@ -111,6 +111,8 @@ enum PlanHealth: Equatable {
     case neverRun, queued, running, stopping
     case ok(Date)
     case failed(Date, String)
+    /// Setup or a preflight check failed, so restic never ran (DECISIONS 23). Carries the reason.
+    case couldntStart(Date, String)
     /// Several failed runs in a row: scheduled ticks only probe and resume on their own (see HaltPolicy).
     case halted(Date, String, Int)
     case cancelled(Date)
@@ -130,6 +132,7 @@ enum PlanHealth: Equatable {
         case .stopping: return "Stopping…"
         case .ok(let d): return "OK · \(Self.rel(d))"
         case .failed(let d, _): return "Failed · \(Self.rel(d))"
+        case .couldntStart(_, let why): return "Couldn’t start · \(why)"
         case .halted(_, _, let n): return "Halted after \(n) failures"
         case .cancelled(let d): return "Cancelled · \(Self.rel(d))"
         case .skipped(let d): return "Skipped · \(Self.rel(d))"
@@ -143,7 +146,7 @@ enum PlanHealth: Equatable {
         case .running: return "arrow.triangle.2.circlepath"
         case .stopping: return "stop.circle.fill"
         case .ok: return Tone.ok.symbol
-        case .failed: return Tone.headsUp.symbol
+        case .failed, .couldntStart: return Tone.headsUp.symbol
         case .halted: return Tone.needsYou.symbol
         case .cancelled: return Tone.cancelled.symbol
         case .skipped: return Tone.skipped.symbol
@@ -155,7 +158,7 @@ enum PlanHealth: Equatable {
         case .neverRun: return .scheduled
         case .queued, .running, .stopping: return .busy
         case .ok: return .ok
-        case .failed: return .headsUp
+        case .failed, .couldntStart: return .headsUp
         case .halted, .overdue: return .needsYou
         case .cancelled: return .cancelled
         case .skipped: return .skipped
@@ -174,14 +177,19 @@ struct LegendView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     StatusSymbol(name: t.symbol).foregroundStyle(t.color).frame(width: 18)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(t.label).font(.callout.weight(.semibold))
-                        Text(t.meaning).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(t.label).font(.callout.weight(.semibold)).foregroundStyle(.primary)
+                        Text(t.meaning).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 320)
+        // Shown from a List section header, whose style (secondary, single line, small caps) must not leak in.
+        .textCase(nil)
+        .lineLimit(nil)
+        .foregroundStyle(.primary)
     }
 }
 

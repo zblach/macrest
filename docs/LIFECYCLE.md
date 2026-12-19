@@ -31,7 +31,7 @@ Everything user-facing (colour, wording, whether to alert) is derived from the d
 | **Class** | `transient` (waiting may fix it), `permanent` (needs the user), `deliberate` (we chose not to run: suspended, not mounted, metered network, user pressed Stop). |
 | **Window** | How old the newest matching snapshot may be before the data counts as unprotected. Defaults from the schedule (§8). |
 | **Phase** | Where a running attempt is: `preamble`, `execution`, `postamble`. |
-| **Outcome** | How an attempt ended: `succeeded`, `failed`, `cancelled`, `interrupted`. |
+| **Outcome** | How an attempt ended: `succeeded`, `failed` (restic erred after takeoff), `couldnt_start` (setup or a preflight check failed; restic never ran), `cancelled` (you stopped it), `skipped`, `interrupted`. |
 | **Warning** | A problem that did not stop an attempt from succeeding, recorded as data on it. |
 | **Suspension** | A temporary, global "no backups" switch with an optional expiry (travel, a bad network). |
 
@@ -131,7 +131,7 @@ events, not edits to the intent.
 
 | Phase | Work | If it fails | Today |
 |---|---|---|---|
-| **preamble** | take the per-plan lock; validate the plan (exists, destination set, paths set, not restore-only, restic found); preconditions (suspended, path mounted, AC power, metered network, time window); resolve secrets | `failed` (validation, secrets) or `cancelled` with a deliberate reason (suspended, precondition, overlap). No snapshot attempted. | ✅ validate + lock; 🟡 preconditions, reasons |
+| **preamble** | take the per-plan lock; validate the plan (exists, destination set, paths set, not restore-only, restic found); setup command; preflight checks (path mounted, endpoint reachable, repo + secret valid, sources readable); preconditions (suspended, AC power, metered network, time window) | invalid config: `failed`. A failed setup or preflight check: **couldn't start** with its reason (DECISIONS 23). A deliberate reason (suspended, precondition, overlap): `skipped`. No snapshot attempted. | ✅ validate + lock, setup/teardown, preflight checks, couldn't start; 🟡 suspension, AC power, metered network, time window |
 | **execution** | `restic backup --json …`, progress parsing. Exit 3 ("some files unreadable") counts as success with a warning. | `failed` | ✅ |
 | **postamble** | `forget --prune` per retention (scoped to `--tag plan:<id>`); optional post-backup check; notification | the attempt stays `succeeded`; the failure is a **warning**. A failed check also flags repository health. | ✅ forget/prune (noted in the message); 🟡 warnings as data, check |
 
@@ -237,13 +237,14 @@ An attempt that did not succeed records a **reason** and a **class**. The class 
 |---|---|---|
 | **transient** | network unreachable, DNS failure, repository locked, secret store temporarily locked, process vanished | next attempt per the backoff above |
 | **permanent** | restic not found, plan misconfigured, secret item missing, password wrong | no backoff; **red at once** ("Blocked: restic not found"), since waiting cannot fix it; notify once |
-| **deliberate** | suspended, destination not mounted, metered network, user pressed Stop | no backoff; quiet; the next tick or an event (resume, mount) is the next attempt |
+| **deliberate** | suspended, metered network, user pressed Stop (a destination that is still missing after setup is a preflight failure: couldn't start, counts toward halting) | no backoff; quiet; the next tick or an event (resume, mount) is the next attempt |
 
 - **Notifications dedupe on a signature** (`plan + phase + reason`): once per signature, with "failed 4 times in a row" in the
   detail line. A preamble failure repeating at every tick must not repeat the notification.
-- **Preflight** 🟡: `macrest-run preflight <plan>` runs the preamble without restic (validate, resolve secrets, check the
-  destination). The app runs it on save and at launch, so a 3 AM failure becomes a 2 PM warning and Keychain "Allow"
-  prompts appear while someone is at the keyboard.
+- **Preflight** ✅ (DECISIONS 23): `macrest-run preflight <plan>` runs the preamble without restic (validate, setup, check the
+  destination, endpoint, repository and sources, teardown). Test Connection in the editor runs the same steps. Still to do:
+  running it on save and at launch (launch needs care: it would run every plan's setup command unasked), so a 3 AM
+  failure becomes a 2 PM warning and Keychain "Allow" prompts appear while someone is at the keyboard.
 
 ## 10. What the UI shows
 
@@ -261,8 +262,8 @@ Everything derives from the unsatisfied intent's **delay**, the latest **reason*
 | no unsatisfied intent, last attempt succeeded | "Complete · 2 h ago" (warning glyph if it has warnings) | green | check |
 
 Orange means *something is executing right now*. Individual attempts in the history list always show their own outcome,
-so a failed first attempt stays visibly failed even when the intent is later satisfied. History rows for `cancelled` attempts
-carry their reason ("Skipped: /Volumes/Backup is not mounted").
+so a failed first attempt stays visibly failed even when the intent is later satisfied. History rows for attempts that did not
+run carry their reason ("Couldn't start · /Volumes/Backup is not mounted", "Skipped · suspended").
 
 Today (✅) the sidebar derives health from the last finished run and the snapshot list; the card shows
 scheduled / running / complete / failed / cancelled / overdue / paused.
@@ -295,7 +296,8 @@ scheduled / running / complete / failed / cancelled / overdue / paused.
 | Warnings as data and plan-level escalation (threshold 3) | 🟡 |
 | `reconcile()` incl. `launchctl print` diagnosis | 🟡 |
 | Backoff, classification, signature dedupe | 🟡 |
-| Suspension; `preflight` | 🟡 |
+| Suspension | 🟡 |
+| `preflight`, setup/teardown hooks, couldn't start | ✅ |
 | Preconditions (mount, AC power, Low Power Mode, metered network, time window), `startOnMount` | ⬜ |
 | Pre-start countdown toast (Run now / Postpone / Skip) | ⬜ |
-| Hooks (pre/post), native sleep assertion replacing `caffeinate`, separate prune cadence, repository `check` health | ⬜ |
+| Native sleep assertion replacing `caffeinate`, separate prune cadence, repository `check` health | ⬜ |

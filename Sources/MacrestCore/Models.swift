@@ -113,19 +113,30 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var oneFileSystem: Bool
     /// Scheduled runs ask first (native notification: Run Now / Postpone 1 Hour / Skip); no answer means run.
     public var askFirst: Bool
+    /// Shell command run before the preflight checks, e.g. `anylinuxfs mount …` (DECISIONS 23). Must be idempotent.
+    /// Non-zero exit or timeout: the run couldn't start. Empty: none.
+    public var setupCommand: String
+    /// Seconds the setup command may take (a microVM boots, so generous).
+    public var setupTimeout: Double
+    /// Shell command run after the run whatever the outcome, e.g. unmount. Its failure is a note, not a status.
+    public var teardownCommand: String
+    public static let defaultSetupTimeout: Double = 120
 
     public init(id: String = "", repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
                 enabled: Bool = true, restoreOnly: Bool = false, extraTags: [String] = [],
-                expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false) {
+                expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false,
+                setupCommand: String = "", setupTimeout: Double = Plan.defaultSetupTimeout, teardownCommand: String = "") {
         self.id = id; self.repo = repo; self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
         self.schedule = schedule; self.retention = retention; self.enabled = enabled
         self.restoreOnly = restoreOnly; self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
         self.excludeCaches = excludeCaches; self.oneFileSystem = oneFileSystem; self.askFirst = askFirst
+        self.setupCommand = setupCommand; self.setupTimeout = setupTimeout; self.teardownCommand = teardownCommand
     }
 
     enum CodingKeys: String, CodingKey {
         case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
+        case setupCommand, setupTimeout, teardownCommand
     }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -143,6 +154,9 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         excludeCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeCaches) ?? true
         oneFileSystem = try c.decodeIfPresent(Bool.self, forKey: .oneFileSystem) ?? false
         askFirst = try c.decodeIfPresent(Bool.self, forKey: .askFirst) ?? false
+        setupCommand = try c.decodeIfPresent(String.self, forKey: .setupCommand) ?? ""
+        setupTimeout = try c.decodeIfPresent(Double.self, forKey: .setupTimeout) ?? Plan.defaultSetupTimeout
+        teardownCommand = try c.decodeIfPresent(String.self, forKey: .teardownCommand) ?? ""
     }
 
     /// Same tag convention as Backrest, so snapshots stay interchangeable.
@@ -177,8 +191,10 @@ public struct StoredSecrets: Equatable {
 
 public struct OperationRecord: Codable, Identifiable, Equatable {
     public enum Kind: String, Codable { case backup, forget, check, restore, initialize }
-    /// `cancelled`: stopped by the user mid-run. `skipped`: deliberately not started (prompt Skip). Neither counts toward a halt.
-    public enum Status: String, Codable { case running, success, failed, cancelled, skipped }
+    /// `failed`: restic erred after takeoff (or the plan is invalid). `couldntStart`: setup or a preflight check failed,
+    /// restic never ran (DECISIONS 23); counts toward a halt like `failed`. `cancelled`: you stopped it.
+    /// `skipped`: deliberately not started (prompt Skip). Neither of the last two counts toward a halt.
+    public enum Status: String, Codable { case running, success, failed, couldntStart = "couldnt_start", cancelled, skipped }
     public var id = UUID()
     public var kind: Kind
     public var planID: String?

@@ -140,6 +140,7 @@ struct PlanEditor: View {
     @State private var flagsText: String
     @State private var tagsText: String
     @State private var overdueText: String
+    @State private var setupTimeoutText: String
     @State private var pwRow: EnvRow
     @State private var envRows: [EnvRow] = []
     @State private var status: String?
@@ -157,6 +158,7 @@ struct PlanEditor: View {
         _flagsText = State(initialValue: plan.repo.flags.joined(separator: "\n"))
         _tagsText = State(initialValue: plan.extraTags.joined(separator: ", "))
         _overdueText = State(initialValue: plan.expectedWithinHours.map { String(Int($0)) } ?? "")
+        _setupTimeoutText = State(initialValue: String(Int(plan.setupTimeout)))
         _pwRow = State(initialValue: EnvRow(key: "password", source: plan.repo.password, storedValue: ""))
     }
 
@@ -183,6 +185,9 @@ struct PlanEditor: View {
         p.repo.env = Dictionary(envRows.filter { !$0.key.isEmpty }.map { ($0.key, $0.source) }, uniquingKeysWith: { _, b in b })
         p.extraTags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if let h = Double(overdueText.trimmingCharacters(in: .whitespaces)), h > 0 { p.expectedWithinHours = h } else { p.expectedWithinHours = nil }
+        p.setupCommand = restoreOnly ? "" : p.setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        p.teardownCommand = restoreOnly ? "" : p.teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let t = Double(setupTimeoutText.trimmingCharacters(in: .whitespaces)), t > 0 { p.setupTimeout = t } else { p.setupTimeout = Plan.defaultSetupTimeout }
         return p
     }
 
@@ -234,6 +239,25 @@ struct PlanEditor: View {
                 Section("Destination") {
                     TextField("Repository", text: $plan.repo.uri,
                               prompt: Text("/Volumes/Backup/restic, b2:bucket:path, s3:…, sftp:user@host:/path, rclone:remote:path"))
+                }
+                if !restoreOnly {
+                    Section {
+                        labelled("Setup", "Runs before every backup, before the destination is checked, e.g. a command that mounts it. Must be safe to run when already mounted. If it fails, the backup couldn’t start.") {
+                            TextField("", text: $plan.setupCommand, prompt: Text("anylinuxfs mount /dev/disk5 -o zpool=tank"))
+                                .textFieldStyle(.roundedBorder).font(.callout.monospaced())
+                        }
+                        labelled("Give it (seconds)", "How long setup may take before the backup is called off.") {
+                            TextField("", text: $setupTimeoutText).textFieldStyle(.roundedBorder).frame(width: 120)
+                        }
+                        labelled("Teardown", "Runs after every backup, whatever the outcome, e.g. an unmount.") {
+                            TextField("", text: $plan.teardownCommand, prompt: Text("anylinuxfs unmount"))
+                                .textFieldStyle(.roundedBorder).font(.callout.monospaced())
+                        }
+                    } header: {
+                        Text("Before and after (optional)")
+                    } footer: {
+                        Text("Shell commands, with Homebrew on PATH and MACREST_PLAN / MACREST_REPOSITORY set. Test Connection runs setup, the checks and teardown; whether the sources can be read is checked by the runner at backup time, since Full Disk Access belongs to it.")
+                    }
                 }
                 Section("Repository password") {
                     SecretSourceFields(row: $pwRow, allowNone: true, valueLabel: "Password")
@@ -328,7 +352,17 @@ struct PlanEditor: View {
 
     private func test() {
         busy = true; status = nil; needsInit = false
-        let r = assemble().repo, s = stored()
+        let p = assemble(), r = p.repo, s = stored()
+        if !p.setupCommand.isEmpty || !p.teardownCommand.isEmpty {
+            // Same preflight as a real run: setup, the checks, teardown.
+            Task {
+                let problem = await app.preflight(p, s) { status = $0.label + "…" }
+                busy = false
+                status = problem.map { "Couldn’t start · " + $0 } ?? "Ready: setup, destination and repository all check out."
+                needsInit = problem?.contains("needs initializing") == true
+            }
+            return
+        }
         Task {
             let res = await app.probe(r, s)
             busy = false

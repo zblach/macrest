@@ -134,7 +134,7 @@ public enum History {
     }
 
     /// Drops finished rows beyond the per-plan count or older than the age limit, except the latest
-    /// success and latest failure of each plan.
+    /// success, latest failure and latest couldn't-start of each plan.
     static func prune(_ db: OpaquePointer?) {
         let sql = """
         DELETE FROM runs WHERE status != 'running'
@@ -143,7 +143,7 @@ public enum History {
             WHERE rn > ?2))
         AND id NOT IN (
             SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY plan_id, status ORDER BY started DESC) AS rn
-                            FROM runs WHERE plan_id IS NOT NULL AND status IN ('success', 'failed'))
+                            FROM runs WHERE plan_id IS NOT NULL AND status IN ('success', 'failed', 'couldnt_start'))
             WHERE rn = 1)
         """
         var st: OpaquePointer?

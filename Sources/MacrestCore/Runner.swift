@@ -50,8 +50,27 @@ public final class BackupRunner {
         return m >= 120 && m % 60 == 0 ? "\(m / 60) hours" : (m == 60 ? "1 hour" : "\(m) minutes")
     }
 
+    /// Invalid configuration: a hard `failed`, never a preflight problem (the editor refuses to save these; this catches
+    /// a hand-edited config). Returns the restic binary.
+    static func validate(_ plan: Plan?, planID: String, config: Config) throws -> (Plan, URL) {
+        guard let plan = plan else { throw ResticError(message: "Unknown plan “\(planID)”") }
+        guard !plan.repo.uri.isEmpty else { throw ResticError(message: "Plan “\(plan.id)” has no repository configured.") }
+        guard !plan.paths.isEmpty, !plan.restoreOnly else { throw ResticError(message: "Plan “\(plan.id)” has nothing to back up.") }
+        guard let bin = Restic.locate(override: config.resticPath) else {
+            throw ResticError(message: "restic not found. Install it (brew install restic) or set its path in macrest Settings.")
+        }
+        return (plan, bin)
+    }
+
+    private func setStep(_ step: Preflight.Step?) {
+        guard var s = status else { return }
+        s.step = step?.label
+        status = s
+        RunFiles.write(s)
+    }
+
     /// Returns nil, logging nothing, when this plan is already running, or (with `quietSkip` set) when it is
-    /// halted and its destination is still unavailable.
+    /// halted and still couldn't start (setup and preflight are re-run quietly, then torn down).
     public func run(onStart: ((OperationRecord) -> Void)? = nil,
                     onProgress: ((BackupProgress) -> Void)? = nil) async -> OperationRecord? {
         guard let l = RunLock.tryAcquire(AppPaths.lock(planID)) else { return nil }
@@ -63,7 +82,7 @@ public final class BackupRunner {
         manual = ManualRun.consume(planID)
         let priorFailures = HaltPolicy.consecutiveFailures(planID: planID, in: History.load())
         if priorFailures >= HaltPolicy.threshold, !manual, let plan = plan,
-           let problem = await Preconditions.destinationProblem(plan.repo) {
+           let problem = await haltProbe(plan, config: config) {
             quietSkip = "halted after \(priorFailures) failed runs; still unavailable: \(problem)"
             lock = nil
             return nil
@@ -116,15 +135,17 @@ public final class BackupRunner {
 
         var detail = ""
         do {
-            guard let plan = plan else { throw ResticError(message: "Unknown plan “\(planID)”") }
+            let (plan, bin) = try Self.validate(plan, planID: planID, config: config)
             let repo = plan.repo
-            guard !repo.uri.isEmpty else { throw ResticError(message: "Plan “\(plan.id)” has no repository configured.") }
-            guard !plan.paths.isEmpty, !plan.restoreOnly else { throw ResticError(message: "Plan “\(plan.id)” has nothing to back up.") }
-            guard let bin = Restic.locate(override: config.resticPath) else {
-                throw ResticError(message: "restic not found. Install it (brew install restic) or set its path in macrest Settings.")
-            }
-            if let problem = await Preconditions.destinationProblem(repo) { throw ResticError(message: problem) }
             let restic = Restic(binary: bin)
+            // Preflight (DECISIONS 23): setup first, since the checks after it can only pass once it has run.
+            if !plan.setupCommand.trimmingCharacters(in: .whitespaces).isEmpty { setStep(.setup) }
+            try await Preflight.setup(plan, job: job)
+            if let problem = await Preflight.checks(plan, restic: restic, job: job, step: { [weak self] in self?.setStep($0) }) {
+                throw PreflightError(problem)
+            }
+            if job.cancelled { throw CancellationError() }
+            setStep(nil)
             let sum = try await restic.backup(plan: plan, host: host.name, repo: repo, job: job) { [weak self] p in
                 Task { @MainActor in self?.handleProgress(p) }
             }
@@ -146,21 +167,71 @@ public final class BackupRunner {
             if job.cancelled || error is CancellationError {
                 rec.status = .cancelled
                 rec.message = "Cancelled"
+            } else if let e = error as? PreflightError {
+                rec.status = .couldntStart
+                rec.message = e.message
             } else {
                 rec.status = .failed
                 rec.message = error.localizedDescription
                 detail = (error as? ResticError)?.detail ?? ""
             }
         }
+        // Teardown runs whatever the outcome (also after a failed setup, to clean up a half-done mount).
+        if let plan = plan, let note = await Preflight.teardown(plan) {
+            rec.message += (rec.message.isEmpty ? "" : " · ") + note
+        }
 
         finished = true
         transition = HaltPolicy.transition(priorFailures: priorFailures, status: rec.status)
-        quiet = !manual && priorFailures >= HaltPolicy.threshold && rec.status == .failed
+        quiet = !manual && priorFailures >= HaltPolicy.threshold && [.failed, .couldntStart].contains(rec.status)
         overrunTask?.cancel()
         rec.end = Date()
         History.append(rec, log: logText(rec, detail: detail))
         RunFiles.remove(planID)
         lock = nil
         return rec
+    }
+
+    /// A halted plan's quiet tick: setup + preflight without recording anything. nil means it would start now
+    /// (setup is left up for the real run, which re-runs it idempotently); otherwise the problem, torn down again.
+    private func haltProbe(_ plan: Plan, config: Config) async -> String? {
+        guard let (plan, bin) = try? Self.validate(plan, planID: planID, config: config) else { return nil }
+        var problem: String?
+        do {
+            try await Preflight.setup(plan, job: job)
+            problem = await Preflight.checks(plan, restic: Restic(binary: bin), job: job)
+        } catch {
+            problem = error.localizedDescription
+        }
+        if problem != nil { _ = await Preflight.teardown(plan) }
+        return problem
+    }
+
+    /// `macrest-run preflight <plan>`: the preamble without restic and without a history row. Leaves the machine as it
+    /// found it: the setup command runs, and so does the teardown. Returns a process exit code.
+    public static func preflight(planID: String, report: (String) -> Void) async -> Int32 {
+        guard let lock = RunLock.tryAcquire(AppPaths.lock(planID)) else {
+            report("A backup of \(planID) is running; preflight skipped.")
+            return 0
+        }
+        defer { withExtendedLifetime(lock) {} }
+        let config = ConfigStore.load()
+        let found = config.plans.first { $0.id == planID }
+        let plan: Plan, bin: URL
+        do { (plan, bin) = try validate(found, planID: planID, config: config) } catch {
+            report("Invalid: \(error.localizedDescription)")
+            return 2
+        }
+        var problem: String?
+        do {
+            if !plan.setupCommand.trimmingCharacters(in: .whitespaces).isEmpty { report(Preflight.Step.setup.label) }
+            try await Preflight.setup(plan)
+            problem = await Preflight.checks(plan, restic: Restic(binary: bin)) { report($0.label) }
+        } catch {
+            problem = error.localizedDescription
+        }
+        if let note = await Preflight.teardown(plan) { report("Note: \(note)") }
+        report(problem.map { "Couldn’t start · \($0)" } ?? "Ready")
+        return problem == nil ? 0 : 1
     }
 }

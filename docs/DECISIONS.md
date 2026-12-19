@@ -242,6 +242,32 @@ orange inverted triangle = heads-up (yield; composed, as SF Symbols has none). R
 spinning arrows, calendar.badge.clock, xmark, pause, forward.end. In progress is yellow in dark mode and blue in light
 mode (system yellow is ~1.3:1 on a light sidebar); one appearance is ever on screen, so the meaning stays one colour.
 
+## 23. Preflight: a failed check means the run couldn't start
+Like a flight: if a preflight check fails, the run doesn't take off. restic never starts, and the outcome is
+**Couldn't start** with the actual reason ("Couldn't start · zpool not reachable after setup"). It is never `failed`
+(reserved for restic erroring after takeoff) and never `cancelled` (that word implies someone chose it: Stop).
+- **Order** (the preamble): 1. static: lock, plan valid, restic found; 2. the plan's optional **setup command**
+  (e.g. `anylinuxfs mount …`), per-plan timeout, generous by default (a microVM boots); 3. destination checks, which
+  confirm setup worked: mounted (the `df` probe), remote endpoint reachable (TCP connect to the URI's host:port),
+  repo + secret valid (`restic cat config`); 4. sources readable (where missing Full Disk Access shows up).
+  Setup must come before any destination check: the zpool can't be reachable until anylinuxfs has mounted it.
+- The setup command must be idempotent (already mounted → exit 0): every tick and every preflight-on-save runs it.
+  An optional teardown command (unmount, stop the VM) is the post-hook; it runs whatever the outcome.
+- **Invalid configuration is not a preflight failure.** The editor refuses to save a half-configured plan (no
+  destination, no paths, bad schedule); one that arrives by hand-editing config.json stays a hard `failed`.
+- **Escalation**: one Couldn't start is a heads-up (orange family; may share the heads-up glyph, the label tells them
+  apart). Consecutive Couldn't starts count toward Halted (21) like failures, so a NAS down for a week turns red instead
+  of staying quiet. A Stop you pressed or a Skip you chose never counts.
+- **Halted plans re-probe with setup**: the quiet probe runs step 2 before step 3, or a setup-dependent plan never
+  auto-resumes.
+- **Visible while it happens**: an active run shows phase + step ("Preflight · running setup", "Preflight · checking
+  destination"), like every other active state.
+- `macrest-run preflight <plan>` runs steps 1–4 without restic; the app runs it on save and at launch (13).
+- The Cancelled legend line stays user intent only: "You stopped it."
+- Built: `setupCommand` / `setupTimeout` / `teardownCommand` on the plan (editor: "Before and after"), `couldnt_start`
+  status, `macrest-run preflight <plan>`, Test Connection runs the full preflight when a plan has hooks. Not yet: running
+  preflight automatically on save or at launch (at launch it would boot every plan's setup unasked).
+
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
 Snapshots tab shows restic's raw `exit_error` JSON line under the real error; show only the human message.

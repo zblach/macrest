@@ -28,7 +28,7 @@ struct ContentView: View {
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p.id)
-                                Text(p.restoreOnly ? "Restore only" : (p.enabled ? p.schedule.summary : "Paused"))
+                                Text(p.restoreOnly ? "Restore only" : (app.live[p.id]?.step ?? (p.enabled ? p.schedule.summary : "Paused")))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -62,6 +62,7 @@ struct ContentView: View {
             }
         }
         .sheet(item: $editing) { PlanEditor(plan: $0).environmentObject(app) }
+        .onAppear { if selection == nil { selection = DemoLaunch.selection } }
         .alert("macrest", isPresented: Binding(get: { app.alert != nil }, set: { if !$0 { app.alert = nil } })) {
             Button("OK") {}
         } message: { Text(app.alert ?? "") }
@@ -360,6 +361,29 @@ struct LegendButton: View {
             .buttonStyle(.plain)
             .help("What the colours mean")
             .popover(isPresented: $shown, arrowEdge: .trailing) { LegendView() }
+            .onAppear { if DemoLaunch.showLegend { shown = true } }
+    }
+}
+
+/// Demo-only launch state for scripted screenshots (scripts/screenshots.sh). Ignored unless MACREST_HOME is set,
+/// so a normal launch can never be steered by the environment.
+/// MACREST_SELECT=<plan id>|activity preselects a sidebar row; MACREST_LEGEND=1 opens the colour key;
+/// MACREST_APPEARANCE=light|dark overrides the system appearance.
+enum DemoLaunch {
+    private static let env = ProcessInfo.processInfo.environment
+    private static var demo: Bool { !(env["MACREST_HOME"] ?? "").isEmpty }
+    static var selection: Selection? {
+        guard demo, let s = env["MACREST_SELECT"], !s.isEmpty else { return nil }
+        return s == "activity" ? .activity : .plan(s)
+    }
+    static var showLegend: Bool { demo && env["MACREST_LEGEND"] == "1" }
+    static var appearance: NSAppearance.Name? {
+        guard demo else { return nil }
+        switch env["MACREST_APPEARANCE"] {
+        case "dark": return .darkAqua
+        case "light": return .aqua
+        default: return nil
+        }
     }
 }
 
@@ -382,6 +406,8 @@ struct StatusCard: View {
             let p = app.liveProgress(plan)
             let pct = p.map { $0.totalBytes > 0 ? " · \(Int($0.percent * 100))%" : "" } ?? ""
             let since = app.live[plan.id].map { "Started " + rel.localizedString(for: $0.start, relativeTo: Date()) } ?? "Starting"
+            // State + status: while preflight runs, say which step.
+            if let step = app.live[plan.id]?.step { return ("Running", step + " · " + since, "arrow.triangle.2.circlepath", Tone.busy.color) }
             return ("Running", since + pct, "arrow.triangle.2.circlepath", Tone.busy.color)
         case .stopping:
             return ("Stopping…", "Waiting for restic to exit", "stop.circle", Tone.busy.color)
@@ -392,9 +418,12 @@ struct StatusCard: View {
         case .failed(let d, let msg):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
             return ("Failed", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, Tone.headsUp.symbol, Tone.headsUp.color)
+        case .couldntStart(let d, let msg):
+            let first = msg.split(separator: "\n").first.map(String.init) ?? msg
+            return ("Couldn’t start", rel.localizedString(for: d, relativeTo: Date()) + " · " + first, Tone.headsUp.symbol, Tone.headsUp.color)
         case .halted(let d, let msg, let n):
             let first = msg.split(separator: "\n").first.map(String.init) ?? msg
-            return ("Halted after \(n) failed runs",
+            return ("Halted after \(n) runs failed or couldn’t start",
                     "Last " + rel.localizedString(for: d, relativeTo: Date()) + " · " + first + " · resumes on its own when a run succeeds",
                     Tone.needsYou.symbol, Tone.needsYou.color)
         case .cancelled(let d):
@@ -442,7 +471,7 @@ struct RunRow: View {
     private var icon: (String, Color) {
         switch r.status {
         case .success: return (Tone.ok.symbol, Tone.ok.color)
-        case .failed: return (Tone.headsUp.symbol, Tone.headsUp.color)
+        case .failed, .couldntStart: return (Tone.headsUp.symbol, Tone.headsUp.color)
         case .cancelled: return (Tone.cancelled.symbol, Tone.cancelled.color)
         case .skipped: return (Tone.skipped.symbol, Tone.skipped.color)
         case .running: return ("arrow.triangle.2.circlepath", Tone.busy.color)
@@ -454,7 +483,8 @@ struct RunRow: View {
             StatusSymbol(name: icon.0, spinning: r.status == .running).foregroundStyle(icon.1)
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(r.kind.rawValue.capitalized) · \(r.title)").fontWeight(.medium)
-                Text(r.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
+                Text(r.status == .couldntStart ? "Couldn’t start · " + r.message : r.message)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
