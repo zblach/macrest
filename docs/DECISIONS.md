@@ -212,7 +212,7 @@ Rule: **decouple UI from function.** Nothing that makes backups happen may depen
 - **Per-plan LaunchAgents stay** as the durable clock: they fire whether or not anything of ours is running.
   Rejected: a long-lived macrest daemon owning scheduling (one more process to keep alive, and less durable).
 - **`macrest-run` is the brain of each tick.** It reads durable state (config, history, ephemeral markers) and decides:
-  run, stay quiet while stalled, or ask. A **stall** (not "pause": paused is reserved for user intent) is computed
+  run, stay quiet while halted, or ask. A **halt** (not "pause": paused is reserved for user intent) is computed
   from history (N consecutive failed runs), never stored, and resumes on the first tick whose preconditions pass.
 - **`macrest` (menu bar app, login item) is presentation only**: menu bar icon, progress panel, native notifications and
   their actions, editor, history. It talks to the runner through the store and timed questions.
