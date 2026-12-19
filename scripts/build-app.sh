@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds build/macrest.app (ad-hoc signed). Optionally bundle restic: RESTIC_BIN=$(which restic) scripts/build-app.sh
+# Builds build/macrest.app, signed with the local identity from make-signing-identity.sh (ad-hoc if absent). Optionally bundle restic: RESTIC_BIN=$(which restic) scripts/build-app.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
@@ -40,6 +40,18 @@ if [[ -n "${RESTIC_BIN:-}" ]]; then
   cp "$RESTIC_BIN" "$APP/Contents/Resources/restic"
 fi
 
-codesign --force --deep --sign - "$APP"
+# A stable identity keeps privacy grants (Full Disk Access) across rebuilds; ad-hoc loses them every build.
+SIGN_ID="${MACREST_SIGN_ID:-macrest local signing}"
+if security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$SIGN_ID\""; then
+  SIGN=("$SIGN_ID")
+else
+  SIGN=(-)
+  echo "warning: no \"$SIGN_ID\" identity; signing ad-hoc, so Full Disk Access resets on every build." >&2
+  echo "         Run scripts/make-signing-identity.sh once to fix that." >&2
+fi
+# Sign the runner on its own with a fixed identifier: it is the binary TCC grants apply to.
+codesign --force --sign "${SIGN[@]}" --identifier io.github.zblach.macrest.run "$APP/Contents/MacOS/macrest-run"
+[[ -f "$APP/Contents/Resources/restic" ]] && codesign --force --sign "${SIGN[@]}" "$APP/Contents/Resources/restic"
+codesign --force --sign "${SIGN[@]}" "$APP"
 echo "Built $APP — move it to /Applications and launch it once to install the schedules."
 echo "Backups run via $APP/Contents/MacOS/macrest-run; grant that binary Full Disk Access if you back up protected folders."
