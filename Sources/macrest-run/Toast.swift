@@ -11,6 +11,8 @@ final class ToastModel: ObservableObject {
     @Published var fraction: Double?
     @Published var cancellable = false
     var onCancel: (() -> Void)?
+    /// Hides the toast; the backup keeps running (the app shows its progress).
+    var onDismiss: (() -> Void)?
 }
 
 struct ToastView: View {
@@ -55,22 +57,29 @@ struct ToastView: View {
                 Text(model.detail)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .truncationMode(.middle)
             }
             // Fixed-width panel: without this the content is centred and the slack splits into gaps on both sides.
             Spacer(minLength: 0)
-            if model.phase == .running && model.cancellable {
-                Button { model.onCancel?() } label: {
+            // ⓧ only hides the toast (it reads as "close"); stopping is its own, labelled button.
+            VStack(alignment: .trailing, spacing: 6) {
+                Button { model.onDismiss?() } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 15))
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help("Stop this backup")
+                .help("Hide; the backup keeps running")
+                .accessibilityLabel("Hide notification")
+                if model.phase == .running && model.cancellable {
+                    Button("Stop") { model.onCancel?() }
+                        .controlSize(.small)
+                        .help("Stop this backup")
+                }
             }
         }
         .padding(.horizontal, 14)
-        .frame(width: 360, height: 76)
+        .frame(width: 380, height: 88)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.14)))
     }
@@ -82,7 +91,7 @@ final class ToastController {
     let model = ToastModel()
     private var panel: NSPanel?
     private var hideTask: Task<Void, Never>?
-    private let size = NSSize(width: 360, height: 76)
+    private let size = NSSize(width: 380, height: 88)
 
     func begin(title: String, onCancel: (() -> Void)?) {
         model.phase = .running
@@ -96,17 +105,10 @@ final class ToastController {
 
     func update(_ p: BackupProgress) {
         guard model.phase == .running else { return }
-        model.fraction = p.totalBytes > 0 ? p.percent : nil
-        var parts: [String] = []
-        if p.totalBytes > 0 {
-            parts.append("\(Self.bytes(p.bytesDone)) of \(Self.bytes(p.totalBytes))")
-        } else if p.totalFiles > 0 {
-            parts.append("\(p.totalFiles) files found")
-        } else {
-            parts.append("Preparing…")
-        }
-        if let s = p.secondsRemaining, s > 0 { parts.append(Self.remaining(s)) }
-        model.detail = parts.joined(separator: " · ")
+        // What restic is doing, not just a number (DECISIONS 30): no bar while it scans, never a bar going backwards.
+        model.fraction = ProgressText.fraction(p)
+        let activity = ProgressText.activity(p)
+        model.detail = ProgressText.headline(p) + (activity.isEmpty ? "" : "\n" + activity)
     }
 
     func finish(success: Bool, title: String, detail: String) {
@@ -130,6 +132,8 @@ final class ToastController {
     }
 
     func dismiss() { hide() }
+
+    init() { model.onDismiss = { [weak self] in self?.hide() } }
 
     // MARK: panel
 

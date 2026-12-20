@@ -104,6 +104,13 @@ public struct Repo: Codable, Equatable, Hashable {
     /// The id plans use: the stored id, or (for one built in code or lifted from an old config) the location key.
     public var ref: String { id.isEmpty ? key : id }
     public var displayName: String { name.isEmpty ? uri : name }
+    /// macrest's own Keychain slots for this repository: values typed into macrest (`.stored`), never picked items.
+    public var storedSlots: Set<String> {
+        var s = Set<String>()
+        if password == .stored { s.insert(key + "/password") }
+        for (k, v) in env where v == .stored { s.insert(key + "/env/" + k) }
+        return s
+    }
     public var hasHooks: Bool {
         !setupCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -132,8 +139,6 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var schedule: Schedule
     public var retention: Retention
     public var enabled: Bool
-    /// A destination kept only for browsing and restoring: no sources, no schedule, no agent.
-    public var restoreOnly: Bool
     /// Extra tags put on new snapshots. When set, existing snapshots carrying all of them count towards
     /// freshness too, which is how a plan adopts backups made before macrest.
     public var extraTags: [String]
@@ -148,17 +153,17 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
 
     public init(id: String = "", repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
-                enabled: Bool = true, restoreOnly: Bool = false, extraTags: [String] = [],
+                enabled: Bool = true, extraTags: [String] = [],
                 expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false) {
         self.id = id; self.repo = repo; self.repositoryID = repo.uri.isEmpty && repo.id.isEmpty ? "" : repo.ref
         self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
         self.schedule = schedule; self.retention = retention; self.enabled = enabled
-        self.restoreOnly = restoreOnly; self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
+        self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
         self.excludeCaches = excludeCaches; self.oneFileSystem = oneFileSystem; self.askFirst = askFirst
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, repositoryID, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
+        case id, repositoryID, paths, excludes, excludeFiles, schedule, retention, enabled, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
     }
     /// Configs from before repositories were objects embedded the destination (and, briefly, hooks) in the plan.
     enum LegacyKeys: String, CodingKey { case repo, setupCommand, setupTimeout, teardownCommand }
@@ -172,7 +177,6 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         schedule = try c.decodeIfPresent(Schedule.self, forKey: .schedule) ?? Schedule(kind: .daily)
         retention = try c.decodeIfPresent(Retention.self, forKey: .retention) ?? Retention()
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        restoreOnly = try c.decodeIfPresent(Bool.self, forKey: .restoreOnly) ?? false
         extraTags = try c.decodeIfPresent([String].self, forKey: .extraTags) ?? []
         expectedWithinHours = try c.decodeIfPresent(Double.self, forKey: .expectedWithinHours)
         excludeCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeCaches) ?? true
@@ -197,7 +201,7 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         try c.encode(id, forKey: .id); try c.encode(repositoryID, forKey: .repositoryID)
         try c.encode(paths, forKey: .paths); try c.encode(excludes, forKey: .excludes); try c.encode(excludeFiles, forKey: .excludeFiles)
         try c.encode(schedule, forKey: .schedule); try c.encode(retention, forKey: .retention)
-        try c.encode(enabled, forKey: .enabled); try c.encode(restoreOnly, forKey: .restoreOnly); try c.encode(extraTags, forKey: .extraTags)
+        try c.encode(enabled, forKey: .enabled); try c.encode(extraTags, forKey: .extraTags)
         try c.encodeIfPresent(expectedWithinHours, forKey: .expectedWithinHours)
         try c.encode(excludeCaches, forKey: .excludeCaches); try c.encode(oneFileSystem, forKey: .oneFileSystem)
         try c.encode(askFirst, forKey: .askFirst)
@@ -226,7 +230,11 @@ public struct Config: Codable, Equatable {
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         repositories = try c.decodeIfPresent([Repo].self, forKey: .repositories) ?? []
-        let decoded = try c.decodeIfPresent([Plan].self, forKey: .plans) ?? []
+        var decoded = try c.decodeIfPresent([Plan].self, forKey: .plans) ?? []
+        // Old "restore-only" plans were a repository kept for browsing: keep the repository (lifted below), drop the plan.
+        struct RestoreOnlyFlag: Decodable { let restoreOnly: Bool? }
+        let flags = (try? c.decodeIfPresent([RestoreOnlyFlag].self, forKey: .plans)) ?? nil
+        let restoreOnlyIDs = Set(zip(decoded, flags ?? []).filter { $0.1.restoreOnly == true }.map { $0.0.id })
         resticPath = try c.decodeIfPresent(String.self, forKey: .resticPath)
         // Old shape: each plan embedded its destination. Lift them, one repository per location.
         for p in decoded where !p.repositoryID.isEmpty && !repositories.contains(where: { $0.ref == p.repositoryID }) {
@@ -241,6 +249,10 @@ public struct Config: Codable, Equatable {
                 legacyHookConflicts.append(repositories[i].displayName)
             }
         }
+        for p in decoded where restoreOnlyIDs.contains(p.id) && !p.repo.uri.isEmpty && repository(p.repositoryID) == nil {
+            repositories.append(p.repo)
+        }
+        decoded.removeAll { restoreOnlyIDs.contains($0.id) }
         plans = decoded
         link()
     }
@@ -262,6 +274,29 @@ public struct Config: Codable, Equatable {
 
     /// Plans that use a repository (deleting it is refused while any do).
     public func plans(using ref: String) -> [Plan] { plans.filter { $0.repositoryID == ref } }
+
+    public enum DeleteRefusal: Error, Equatable { case inUse(plans: [String]) }
+
+    /// Removes a plan. Its repository and its history stay (the log is append-only).
+    @discardableResult
+    public mutating func deletePlan(_ id: String) -> Plan? {
+        guard let i = plans.firstIndex(where: { $0.id == id }) else { return nil }
+        return plans.remove(at: i)
+    }
+
+    /// Removes a repository from macrest. Refused while plans use it, unless `cascade` (then those plans go too).
+    /// Returns the removed plans and the Keychain slots to delete: only values typed into macrest for it, never items
+    /// the user picked from their Keychain, and never a slot another repository at the same location still uses.
+    /// Nothing in the repository itself is touched.
+    public mutating func deleteRepository(_ ref: String, cascade: Bool) throws -> (plans: [String], slots: [String]) {
+        guard let repo = repository(ref) else { return ([], []) }
+        let users = plans(using: ref).map(\.id)
+        if !users.isEmpty && !cascade { throw DeleteRefusal.inUse(plans: users) }
+        plans.removeAll { $0.repositoryID == ref }
+        repositories.removeAll { $0.ref == ref }
+        let stillUsed = repositories.reduce(into: Set<String>()) { $0.formUnion($1.storedSlots) }
+        return (users, repo.storedSlots.subtracting(stillUsed).sorted())
+    }
 
     /// Fills each plan's `repo` from `repositories`.
     public mutating func link() {

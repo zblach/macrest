@@ -75,8 +75,19 @@ final class AppState: ObservableObject {
         _ = first  // a finished backup recorded its own observation; nothing to fetch
     }
 
+    /// While a run is active the live files are re-read every second as well, not only on directory events, so the
+    /// card keeps moving even if an event is missed. Stops when nothing runs.
+    private var liveTimer: Timer?
+
     func reloadLive() {
         live = Dictionary(RunFiles.active().map { ($0.planID, $0) }, uniquingKeysWith: { a, _ in a })
+        if live.isEmpty {
+            liveTimer?.invalidate(); liveTimer = nil
+        } else if liveTimer == nil {
+            liveTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.reloadLive() }
+            }
+        }
         if deferredSync.contains(where: { live[$0] == nil }) { deferredRetries = 0; syncAgents() }
     }
 
@@ -89,6 +100,8 @@ final class AppState: ObservableObject {
     private var runnerPath: String {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/macrest-run").path
     }
+    /// macrest-run, the binary that needs Full Disk Access (shown in Finder for dragging into the list).
+    var runnerURL: URL { URL(fileURLWithPath: runnerPath) }
 
     /// Installs/updates one LaunchAgent per plan. launchd owns the clock.
     func syncAgents() {
@@ -102,7 +115,7 @@ final class AppState: ObservableObject {
             syncErrors = ["Demo data (MACREST_HOME is set): schedules are inactive and launchd is untouched."]
             return
         }
-        let plans = config.plans.filter { !$0.restoreOnly }
+        let plans = config.plans
         let runner = runnerPath
         guard Bundle.main.bundleURL.pathExtension == "app",
               FileManager.default.isExecutableFile(atPath: runner) else {
@@ -167,7 +180,7 @@ final class AppState: ObservableObject {
     func liveProgress(_ plan: Plan) -> BackupProgress? { live[plan.id]?.progress }
 
     func nextRun(for plan: Plan) -> Date? {
-        guard plan.enabled, !plan.restoreOnly else { return nil }
+        guard plan.enabled else { return nil }
         return plan.schedule.next(after: Date())
     }
 
@@ -176,7 +189,7 @@ final class AppState: ObservableObject {
     /// How fresh this plan's newest snapshot is, from the execution log alone (observations and successful runs),
     /// plus anything listed live this session. nil when nothing is known yet.
     func freshness(of plan: Plan) -> Freshness? {
-        guard plan.enabled, !plan.restoreOnly else { return nil }
+        guard plan.enabled else { return nil }
         var newest = FreshnessCheck.newestKnown(plan, observation: observations[plan.id], history: history)
         if let snaps = snapshotCache[plan.repo.key], let live = FreshnessCheck.latest(for: plan, in: snaps, hosts: identity.all)?.time {
             newest = max(newest ?? live, live)
@@ -248,9 +261,12 @@ final class AppState: ObservableObject {
             snapshotCache[key] = s
             snapshotErrors[key] = nil
             // What we just saw is a fact for the log too, for every plan on this repository.
-            for p in config.plans where p.repo.key == key && !p.restoreOnly {
+            for p in config.plans where p.repo.key == key {
                 History.observe(FreshnessCheck.observation(p, snapshots: s, hosts: identity.all))
             }
+            // And the repository as a whole (every host and tag), for its own page.
+            History.observe(SnapshotObservation(planID: Self.repoObservationKey(plan.repo), repoKey: key, at: Date(),
+                                                count: s.count, newest: s.map(\.time).max()))
             notifiedOverdue.formIntersection(Set(overduePlans.map(\.id)))
             scheduleExpiry()
             return s
@@ -266,7 +282,7 @@ final class AppState: ObservableObject {
         expiryTask?.cancel()
         let current = Date()
         var next: Date?
-        for p in config.plans where p.enabled && !p.restoreOnly {
+        for p in config.plans where p.enabled {
             if case .fresh(_, let d)? = freshness(of: p), d > current { next = min(next ?? d, d) }
         }
         guard let when = next else { return }
@@ -298,73 +314,67 @@ final class AppState: ObservableObject {
 
     /// Test for a plan from the editor: `macrest-run preflight -` on the edited plan (setup, destination, server,
     /// password, sources readable, teardown), with the runner's own access. nil when it would start.
-    func testPlan(_ plan: Plan, step: @escaping (String) -> Void) async -> String? {
-        let runner = URL(fileURLWithPath: runnerPath)
-        guard FileManager.default.isExecutableFile(atPath: runner.path) else { return "macrest-run is not bundled with this build" }
+    func testPlan(_ plan: Plan, step: @escaping (String) -> Void, headsUp: @escaping (HeadsUp.Item) -> Void = { _ in }) async -> String? {
         guard let json = try? JSONEncoder().encode(plan) else { return "Could not encode the plan" }
-        let p = Process()
-        p.executableURL = runner
-        p.arguments = ["preflight", "-"]
-        var env = ProcessInfo.processInfo.environment
-        env["MACREST_PLAN_JSON"] = String(decoding: json, as: UTF8.self)
-        p.environment = env
-        let out = Pipe()
-        p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-        let (exits, exited) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        p.terminationHandler = { exited.yield($0.terminationStatus); exited.finish() }
-        do { try p.run() } catch { return error.localizedDescription }
         var last = ""
+        let status: Int32
         do {
-            for try await line in out.fileHandleForReading.bytes.lines {
+            status = try await runRunner(["preflight", "-"], env: ["MACREST_PLAN_JSON": String(decoding: json, as: UTF8.self)]) { line in
+                if let item = HeadsUp.decode(line) { headsUp(item); return }
                 last = line
                 if line.hasPrefix("Preflight · ") { step(line + "…") }
             }
-        } catch {}
-        var status: Int32 = -1
-        for await s in exits { status = s }
+        } catch { return error.localizedDescription }
         if status == 0 { return nil }
         for prefix in ["Couldn’t start · ", "Invalid: "] where last.hasPrefix(prefix) { return String(last.dropFirst(prefix.count)) }
         return last.isEmpty ? "Preflight failed (exit \(status))" : last
     }
 
-    /// What Test Connection found for a repository from the editor (saved or not).
-    enum RepoProbe: Equatable { case existing(snapshots: Int), empty, failed(String) }
-
-    /// Test Connection for a repository: joins its users (so setup runs only if no backup is using it, and teardown
-    /// only if nobody else is), checks destination, server and password, and counts snapshots. Never initializes.
-    func testRepository(_ repo: Repo, _ stored: StoredSecrets, step: (Preflight.Step) -> Void) async -> RepoProbe {
-        guard let r = try? restic() else { return .failed("restic not found") }
-        if repo.hasHooks { step(.setup) }
-        let use: RepoUse
-        do { use = try await RepoUse.acquire(repo, planID: nil) } catch { return .failed(error.localizedDescription) }
-        var result: RepoProbe
-        step(.destination)
-        if let p = await Preconditions.destinationProblem(repo) {
-            result = .failed(p)
-        } else if let t = Endpoint.target(for: repo), let p = await { step(.endpoint); return await Endpoint.problem(t) }() {
-            result = .failed(p)
-        } else {
-            step(.repository)
-            switch await r.probe(repo: repo, stored: stored) {
-            case .notInitialized: result = .empty
-            case .failed(let m): result = .failed(m)
-            case .ok:
-                let n = (try? await r.snapshots(repo: repo, stored: stored).count) ?? 0
-                result = .existing(snapshots: n)
-            }
+    /// Runs macrest-run as its own responsible process (so privacy prompts and grants are macrest-run's, never the
+    /// app's, DECISIONS 28), feeding each stdout line to `line`. Returns the exit status.
+    func runRunner(_ args: [String], env extra: [String: String], line: (String) -> Void) async throws -> Int32 {
+        let runner = URL(fileURLWithPath: runnerPath)
+        guard FileManager.default.isExecutableFile(atPath: runner.path) else { throw ResticError(message: "macrest-run is not bundled with this build") }
+        var env = ProcessInfo.processInfo.environment
+        for (k, v) in extra { env[k] = v }
+        let sp = try SpawnedProcess.launch(runner.path, args, env: env)
+        let lines = Locked<[String]>([])
+        // Lines are collected on the reader's thread and delivered here, on the caller's actor.
+        async let drained: Void = PipeLines.read(sp.stdout) { l in lines.with { $0.append(l) } }
+        async let errDrained: Void = PipeLines.read(sp.stderr) { _ in }
+        var delivered = 0
+        while true {
+            let batch = lines.with { Array($0[delivered...]) }
+            batch.forEach(line); delivered += batch.count
+            if sp.hasExited { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        if let note = await use.release(planID: nil), case .existing = result { result = .failed("Connected, but " + note) }
-        return result
+        await drained; await errDrained
+        lines.with { Array($0[delivered...]) }.forEach(line)
+        return await sp.wait()
     }
 
-    /// Creates the repository, with its setup run first (a pool has to be mounted to initialize on it).
+    /// Test Connection for a repository (saved or not), run by macrest-run (`test-repo`): it joins the repository's
+    /// users (setup only if no backup is using it, teardown only if nobody else is), checks destination, server and
+    /// password, and counts every snapshot. Never initializes.
+    func testRepository(_ repo: Repo, _ stored: StoredSecrets, step: @escaping (String) -> Void) async -> RepositoryTest.Result {
+        var result: RepositoryTest.Result?
+        do {
+            let env = try ResticBroker.request(repo: repo, stored: stored, base: [:])
+            let status = try await runRunner(["test-repo", "-"], env: env) { line in
+                if let r = RepositoryTest.decode(line) { result = r } else if line.hasPrefix("Preflight · ") { step(line + "…") }
+            }
+            return result ?? .failed("Test ended without a result (exit \(status))")
+        } catch { return .failed(error.localizedDescription) }
+    }
+
+    /// Creates the repository (macrest-run `init-repo`), with its setup run first: a pool has to be mounted to
+    /// initialize on it.
     func initRepo(_ repo: Repo, _ stored: StoredSecrets) async throws {
-        let use = try await RepoUse.acquire(repo, planID: nil)
-        do { try await restic().initRepo(repo: repo, stored: stored) } catch {
-            _ = await use.release(planID: nil)
-            throw error
-        }
-        _ = await use.release(planID: nil)
+        var last = ""
+        let env = try ResticBroker.request(repo: repo, stored: stored, base: [:])
+        let status = try await runRunner(["init-repo", "-"], env: env) { last = $0 }
+        if status != 0 { throw ResticError(message: last.isEmpty ? "Initialize failed (exit \(status))" : last) }
     }
 
     // MARK: config edits
@@ -376,13 +386,6 @@ final class AppState: ObservableObject {
         persistConfig()
     }
 
-    /// Keychain slots a repo uses for values typed into macrest.
-    private func storedSlots(_ r: Repo) -> Set<String> {
-        var s = Set<String>()
-        if r.password == .stored { s.insert(r.key + "/password") }
-        for (k, v) in r.env where v == .stored { s.insert(r.key + "/env/" + k) }
-        return s
-    }
 
     /// Saves a repository (new or edited): typed secrets go to its Keychain slots through macrest-run, slots no
     /// repository uses any more are dropped, and every plan using it picks up the change. Returns false on error.
@@ -400,8 +403,8 @@ final class AppState: ObservableObject {
         let old = config.repository(repo.ref)
         config.upsert(repo)
         if let old = old {
-            let inUse = config.repositories.reduce(into: Set<String>()) { $0.formUnion(storedSlots($1)) }
-            for slot in storedSlots(old).subtracting(inUse) { try? keychainSlot("delete", slot) }
+            let inUse = config.repositories.reduce(into: Set<String>()) { $0.formUnion($1.storedSlots) }
+            for slot in old.storedSlots.subtracting(inUse) { try? keychainSlot("delete", slot) }
         }
         persistConfig()
         return true
@@ -416,7 +419,8 @@ final class AppState: ObservableObject {
 
     /// Removes the plan; its repository stays (other plans, browsing, a later plan may use it).
     func deletePlan(_ plan: Plan) {
-        config.plans.removeAll { $0.id == plan.id }
+        config.deletePlan(plan.id)
+        notifiedOverdue.remove(plan.id)
         if !config.plans.contains(where: { $0.repo.key == plan.repo.key }) {
             snapshotCache[plan.repo.key] = nil
             snapshotErrors[plan.repo.key] = nil
@@ -425,11 +429,31 @@ final class AppState: ObservableObject {
         syncAgents()
     }
 
-    /// Stop backing up but keep the destination for browsing and restoring.
-    func keepRestoreOnly(_ plan: Plan) {
-        var p = plan
-        p.restoreOnly = true; p.enabled = false; p.paths = []; p.excludes = []
-        savePlan(p)
+    /// Removes a repository from macrest (refused while backups use it, unless `cascade`). Only macrest's own
+    /// Keychain values for it are deleted; picked Keychain items and the repository's contents are never touched.
+    func deleteRepository(_ repo: Repo, cascade: Bool) {
+        do {
+            let (removed, slots) = try config.deleteRepository(repo.ref, cascade: cascade)
+            for slot in slots { try? keychainSlot("delete", slot) }
+            for id in removed { notifiedOverdue.remove(id) }
+            snapshotCache[repo.key] = nil
+            snapshotErrors[repo.key] = nil
+            persistConfig()
+            if !removed.isEmpty { syncAgents() }
+        } catch Config.DeleteRefusal.inUse(let plans) {
+            alert = "“\(repo.displayName)” is used by " + plans.joined(separator: ", ") + ". Delete those backups first, or delete them together."
+        } catch { alert = error.localizedDescription }
+    }
+
+    /// Observations for a repository as a whole are keyed apart from plans'.
+    static func repoObservationKey(_ repo: Repo) -> String { "repo:" + repo.ref }
+
+    /// "212 snapshots · as of today 10:31" for a repository, from its last listing.
+    func repositorySummary(_ repo: Repo) -> String? {
+        guard let o = observations[Self.repoObservationKey(repo)] else { return nil }
+        let today = Calendar.current.isDateInToday(o.at)
+        return "\(o.count) snapshot\(o.count == 1 ? "" : "s") · as of \(today ? "today " : "")"
+            + o.at.formatted(date: today ? .omitted : .abbreviated, time: .shortened)
     }
 
     // MARK: backups (delegated to launchd / macrest-run)
@@ -443,14 +467,13 @@ final class AppState: ObservableObject {
         // launchd jobs don't inherit MACREST_HOME, so in demo mode a kickstart would run against the real
         // config (or a stale agent). Run the bundled runner directly with the demo home instead.
         if let home = demoHome {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: runnerPath)
-            p.arguments = ["run", plan.id]
             var env = ProcessInfo.processInfo.environment
             env["MACREST_HOME"] = home
-            p.environment = env
             ManualRun.request(plan.id)
-            do { try p.run() } catch { ManualRun.cancel(plan.id); alert = "Could not start the backup: \(error.localizedDescription)" }
+            // Its own responsible process, like a launchd-started run (DECISIONS 28).
+            do { _ = try SpawnedProcess.launch(runnerPath, ["run", plan.id], env: env) } catch {
+                ManualRun.cancel(plan.id); alert = "Could not start the backup: \(error.localizedDescription)"
+            }
             return
         }
         ManualRun.request(plan.id)

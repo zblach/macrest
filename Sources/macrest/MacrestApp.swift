@@ -49,7 +49,7 @@ struct MacrestApp: App {
     private var menuSymbol: String {
         if !app.live.isEmpty || !app.run.isIdle { return "arrow.triangle.2.circlepath" }
         // Only "needs you" (red) changes the glyph; heads-ups stay in the menu.
-        let needsYou = app.config.plans.contains { $0.enabled && !$0.restoreOnly && app.health(of: $0).tone == .needsYou }
+        let needsYou = app.config.plans.contains { $0.enabled && app.health(of: $0).tone == .needsYou }
         return needsYou ? "externaldrive.badge.exclamationmark" : "externaldrive.badge.timemachine"
     }
 
@@ -91,7 +91,7 @@ struct MenuContent: View {
                 Text("Stopping “\(s.planID)”…")
             } else {
                 if let p = s.progress, p.totalBytes > 0 {
-                    Text("Backing up “\(s.planID)” — \(Int(p.percent * 100))%")
+                    Text("Backing up “\(s.planID)” — " + (ProgressText.fraction(p).map { "\(Int($0 * 100))%" } ?? (p.phase ?? "working")))
                 } else {
                     Text("Backing up “\(s.planID)”…")
                 }
@@ -109,7 +109,7 @@ struct MenuContent: View {
             Text("⚠︎ “\(p.id)”: no recent snapshot")
         }
         Divider()
-        ForEach(app.config.plans.filter { !$0.restoreOnly }) { p in
+        ForEach(app.config.plans) { p in
             Button("Back Up “\(p.id)” Now") { app.backupNow(p) }.disabled(app.isBackingUp(p))
         }
         Divider()

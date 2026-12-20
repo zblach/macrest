@@ -38,6 +38,21 @@ public enum History {
         newest    REAL
     );
     CREATE INDEX IF NOT EXISTS observations_plan_at ON observations (plan_id, at DESC);
+    CREATE TABLE IF NOT EXISTS run_stats (
+        plan_id     TEXT NOT NULL,
+        at          REAL NOT NULL,
+        total_files INTEGER NOT NULL,
+        total_bytes INTEGER NOT NULL,
+        data_added  INTEGER NOT NULL,
+        duration    REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS run_stats_plan_at ON run_stats (plan_id, at DESC);
+    CREATE TABLE IF NOT EXISTS churn_marks (
+        plan_id   TEXT NOT NULL,
+        at        REAL NOT NULL,
+        mark      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS churn_marks_plan_at ON churn_marks (plan_id, at DESC);
     """
 
     private static func open() -> OpaquePointer? {
@@ -145,6 +160,61 @@ public enum History {
         sqlite3_step(st)
         sqlite3_exec(db, "DELETE FROM observations WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY at DESC) AS rn FROM observations) WHERE rn > 50)", nil, nil, nil)
         DistributedNotificationCenter.default().postNotificationName(.init(notification), object: nil, userInfo: nil, deliverImmediately: true)
+    }
+
+    /// What a successful run read and added (insert only), for the next run's estimate.
+    public static func recordStats(_ r: RunStats) {
+        guard let db = open() else { return }
+        defer { sqlite3_close(db) }
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "INSERT INTO run_stats (plan_id, at, total_files, total_bytes, data_added, duration) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                 -1, &st, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(st) }
+        bind(st, 1, r.planID)
+        sqlite3_bind_double(st, 2, r.at.timeIntervalSince1970)
+        sqlite3_bind_int64(st, 3, Int64(r.totalFiles)); sqlite3_bind_int64(st, 4, r.totalBytes); sqlite3_bind_int64(st, 5, r.dataAdded)
+        sqlite3_bind_double(st, 6, r.duration)
+        sqlite3_step(st)
+    }
+
+    /// Where a successful run started in the FSEvents journal (insert only), for the next run's change estimate.
+    public static func recordMark(planID: String, _ m: Churn.Mark) {
+        guard let db = open(), let json = try? JSONEncoder().encode(m) else { return }
+        defer { sqlite3_close(db) }
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "INSERT INTO churn_marks (plan_id, at, mark) VALUES (?1, ?2, ?3)", -1, &st, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(st) }
+        bind(st, 1, planID); sqlite3_bind_double(st, 2, m.at.timeIntervalSince1970); bind(st, 3, String(decoding: json, as: UTF8.self))
+        sqlite3_step(st)
+    }
+
+    public static func latestMark(planID: String) -> Churn.Mark? {
+        guard let db = open() else { return nil }
+        defer { sqlite3_close(db) }
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT mark FROM churn_marks WHERE plan_id = ?1 ORDER BY at DESC LIMIT 1", -1, &st, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(st) }
+        bind(st, 1, planID)
+        guard sqlite3_step(st) == SQLITE_ROW, let t = text(st, 0) else { return nil }
+        return try? JSONDecoder().decode(Churn.Mark.self, from: Data(t.utf8))
+    }
+
+    /// A plan's recent run stats, newest first.
+    public static func recentStats(planID: String, limit: Int = 10) -> [RunStats] {
+        guard let db = open() else { return [] }
+        defer { sqlite3_close(db) }
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT at, total_files, total_bytes, data_added, duration FROM run_stats WHERE plan_id = ?1 ORDER BY at DESC LIMIT ?2",
+                                 -1, &st, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(st) }
+        bind(st, 1, planID); sqlite3_bind_int(st, 2, Int32(limit))
+        var out: [RunStats] = []
+        while sqlite3_step(st) == SQLITE_ROW {
+            out.append(RunStats(planID: planID, at: Date(timeIntervalSince1970: sqlite3_column_double(st, 0)),
+                                totalFiles: Int(sqlite3_column_int64(st, 1)), totalBytes: sqlite3_column_int64(st, 2),
+                                dataAdded: sqlite3_column_int64(st, 3), duration: sqlite3_column_double(st, 4)))
+        }
+        return out
     }
 
     /// The latest observation per plan.

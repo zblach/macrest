@@ -25,6 +25,7 @@ shoot() { # appearance target
     repo-*-test)  t=${target#repo-}; env+=(--env "MACREST_EDIT_REPO=${t%-test}" --env MACREST_EDIT_TEST=1) ;;
     repo-*-options) t=${target#repo-}; env+=(--env "MACREST_EDIT_REPO=${t%-options}" --env MACREST_OPTIONS=1) ;;
     repo-*)       env+=(--env "MACREST_EDIT_REPO=${target#repo-}") ;;                                     # new: repo-new
+    repodetail-*) env+=(--env "MACREST_SELECT=repo:${target#repodetail-}") ;;
     *)            env+=(--env "MACREST_SELECT=$target") ;;
   esac
   pkill -x macrest || true
@@ -40,7 +41,7 @@ shoot() { # appearance target
 }
 
 for mode in light dark; do
-  for t in $PLANS activity legend edit-demo-pool edit-demo-notes-test edit-demo-pool-test edit-demo-archive repo-new repo-demo-b2 repo-demo-b2-options repo-demo-pool repo-demo-notes-test repo-demo-fresh-test repo-demo-nas-test; do
+  for t in $PLANS activity legend repodetail-demo-archive repodetail-demo-b2 edit-demo-pool edit-demo-notes-test edit-demo-pool-test repo-new repo-demo-b2 repo-demo-b2-options repo-demo-pool repo-demo-notes-test repo-demo-fresh-test repo-demo-nas-test; do
     shoot "$mode" "$t"
   done
 done

@@ -35,6 +35,8 @@ public struct RunStatus: Codable, Equatable {
     public var overranAt: Date?
     /// What an active run is doing within its phase, e.g. "Preflight · running setup"; nil once restic runs.
     public var step: String?
+    /// When this file was last written: at least once a second while the run is alive (the runner's heartbeat).
+    public var updatedAt: Date?
     public init(opID: UUID, planID: String, pid: Int32, start: Date, progress: BackupProgress? = nil, stopping: Bool = false) {
         self.opID = opID; self.planID = planID; self.pid = pid; self.start = start
         self.progress = progress; self.stopping = stopping
@@ -46,6 +48,8 @@ public enum RunFiles {
     static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
 
     public static func write(_ s: RunStatus) {
+        var s = s
+        s.updatedAt = Date()
         guard let d = try? encoder.encode(s) else { return }
         let url = AppPaths.status(s.planID)
         let tmp = url.appendingPathExtension("tmp")

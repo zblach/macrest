@@ -22,44 +22,42 @@ public enum Hook {
         let log = FileManager.default.temporaryDirectory.appendingPathComponent("macrest-hook-\(UUID().uuidString).log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         defer { try? FileManager.default.removeItem(at: log) }
-        guard let fh = try? FileHandle(forWritingTo: log) else { return .failed(-1, "cannot create a log file for the command") }
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", command]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         for (k, v) in extra { env[k] = v }
-        p.environment = env
-        p.standardOutput = fh; p.standardError = fh; p.standardInput = FileHandle.nullDevice
-        job?.process = p
+        // Own process group: on timeout or Stop the whole tree goes (a hung mount helper and its children), while a
+        // daemon left behind by a command that finished normally is left alone.
+        let sp: SpawnedProcess
+        do {
+            sp = try SpawnedProcess.launch("/bin/sh", ["-c", command], env: env, disclaimResponsibility: false,
+                                           newProcessGroup: true, outputFile: log.path)
+        } catch { return .failed(-1, error.localizedDescription) }
+        job?.spawned = sp
+        job?.stopGrace = 2
+        if job?.cancelled == true { sp.stop(grace: 2) }
+        defer { job?.stopGrace = 10 }
 
-        enum End { case exited(Int32), timedOut, launchFailed(String) }
+        enum End { case exited(Int32), timedOut }
         let end: End = await withCheckedContinuation { (cont: CheckedContinuation<End, Never>) in
             let done = Locked(false)
             @Sendable func finish(_ e: End) {
                 if done.with({ d -> Bool in defer { d = true }; return d }) { return }
                 cont.resume(returning: e)
             }
-            p.terminationHandler = { finish(.exited($0.terminationStatus)) }
-            do { try p.run() } catch { return finish(.launchFailed(error.localizedDescription)) }
+            Task { finish(.exited(await sp.wait())) }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                guard p.isRunning else { return }
-                p.terminate()
-                DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-                    if p.isRunning { kill(p.processIdentifier, SIGKILL) }
-                }
+                guard !sp.hasExited else { return }
+                sp.stop(grace: 2)
                 finish(.timedOut)
             }
         }
-        try? fh.close()
         let output = tail(log)
         if job?.cancelled == true { return .cancelled }
         switch end {
         case .exited(0): return .ok
         case .exited(let code): return .failed(code, output)
         case .timedOut: return .timedOut(output)
-        case .launchFailed(let why): return .failed(-1, why)
         }
     }
 
@@ -183,7 +181,20 @@ public enum Preflight {
         case endpoint = "reaching server"
         case repository = "opening repository"
         case sources = "reading sources"
-        public var label: String { "Preflight · " + rawValue }
+        case parent = "finding the previous snapshot"
+        case retention = "applying retention"
+        case teardown = "running teardown"
+        case headsUp = "looking for sparse files and other volumes"
+        case churn = "estimating changes since the last run"
+        public var label: String {
+            switch self {
+            case .parent: return "Finding the previous snapshot"
+            case .retention: return "Applying retention (forget)"
+            case .teardown: return "Teardown"
+            case .churn: return "Estimating changes since the last run"
+            default: return "Preflight · " + rawValue
+            }
+        }
     }
 
     /// Runs the plan's setup command, if any. Throws PreflightError, or CancellationError on Stop.
@@ -228,8 +239,13 @@ public enum Preflight {
         case .notInitialized: return "No repository at \(plan.repo.uri) (it needs initializing)"
         case .failed(let m): return job?.cancelled == true ? nil : "Cannot open the repository: " + firstLine(m)
         }
-        if includeSources && !plan.restoreOnly {
+        if includeSources {
             step(.sources)
+            // Without Full Disk Access, reading a guarded folder would raise a privacy prompt mid-transfer (or skip
+            // files). Stop here instead, with the fix in the reason (DECISIONS 28).
+            if let p = plan.paths.first(where: { Privacy.isProtected($0) }), !Privacy.hasFullDiskAccess() {
+                return "\(Privacy.fullDiskAccessHint) to read \(p). Add it in System Settings › Privacy & Security › Full Disk Access."
+            }
             if let p = sourceProblem(plan.paths) { return p }
         }
         return nil
@@ -318,4 +334,227 @@ public final class RepoUse {
     }
 
     deinit { if usersFD >= 0 { close(usersFD) } }  // the kernel drops the shared lock with the descriptor
+}
+
+/// macOS privacy (TCC) as preflight sees it: prompts belong in Test and preflight, never in the middle of a run.
+public enum Privacy {
+    /// Whether this process (macrest-run) has Full Disk Access: the system's TCC database is readable only with it.
+    /// Unknown (file missing) counts as yes, so an odd system never blocks backups.
+    /// The system-wide database is checked first: the per-user one only exists once something has been granted.
+    public static func hasFullDiskAccess(home: String = NSHomeDirectory()) -> Bool {
+        for path in ["/Library/Application Support/com.apple.TCC/TCC.db", home + "/Library/Application Support/com.apple.TCC/TCC.db"] {
+            let fd = open(path, O_RDONLY)
+            if fd >= 0 { close(fd); return true }
+            if errno == EPERM || errno == EACCES { return false }
+        }
+        return true
+    }
+
+    /// Folders macOS guards with a per-folder prompt or Full Disk Access.
+    static func protectedRoots(home: String) -> [String] {
+        ["Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music"].map { home + "/" + $0 } + ["/Volumes"]
+    }
+
+    /// A source is protected when it is inside a guarded folder, or contains one (backing up the home folder reads
+    /// Desktop and Documents too).
+    public static func isProtected(_ raw: String, home: String = NSHomeDirectory()) -> Bool {
+        var path = (raw as NSString).expandingTildeInPath
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        return protectedRoots(home: home).contains { root in
+            path == root || path.hasPrefix(root + "/") || root.hasPrefix(path == "/" ? "/" : path + "/")
+        }
+    }
+
+    public static let fullDiskAccessHint = "macrest-run needs Full Disk Access"
+    /// System Settings › Privacy & Security › Full Disk Access.
+    /// (On macOS 27 this form scrolls Privacy & Security to the Full Disk Access row; the newer
+    /// `com.apple.settings.PrivacySecurity.extension` form only opens the top of the pane.)
+    public static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+}
+
+/// Test Connection for a repository, run inside macrest-run (`macrest-run test-repo -`) so that every file, volume
+/// and Keychain access it makes is macrest-run's own. Secrets are read once; setup and teardown are shared (25).
+@MainActor
+public enum RepositoryTest {
+    public enum Result: Equatable {
+        /// `total`: every snapshot in the repository, whoever made it; nil with `listError` when listing failed.
+        case existing(total: Int?, hosts: Int, listError: String?)
+        case empty
+        case failed(String)
+    }
+
+    public static func run(_ repo: Repo, stored: StoredSecrets?, config: Config, step: (Preflight.Step) -> Void) async -> Result {
+        guard let bin = Restic.locate(override: config.resticPath) else { return .failed("restic not found") }
+        if repo.hasHooks { step(.setup) }
+        let use: RepoUse
+        do { use = try await RepoUse.acquire(repo, planID: nil) } catch { return .failed(error.localizedDescription) }
+        var result = await check(repo, stored: stored, config: config, bin: bin, step: step)
+        if let note = await use.release(planID: nil), case .existing = result { result = .failed("Connected, but " + note) }
+        return result
+    }
+
+    private static func check(_ repo: Repo, stored: StoredSecrets?, config: Config, bin: URL, step: (Preflight.Step) -> Void) async -> Result {
+        step(.destination)
+        if let p = await Preconditions.destinationProblem(repo) { return .failed(p) }
+        if let t = Endpoint.target(for: repo) {
+            step(.endpoint)
+            if let p = await Endpoint.problem(t) { return .failed(p) }
+        }
+        // macrest's own stored values only for a saved repository with the same location and flags (24).
+        let saved = config.repositories.contains { $0.key == repo.key && $0.flags == repo.flags }
+        let env: [String: String]
+        do { env = try ResticEnv.make(repo: repo, base: ProcessInfo.processInfo.environment, stored: stored, readSlots: saved) } catch {
+            return .failed("Cannot read the repository’s secrets: " + error.localizedDescription)
+        }
+        let restic = Restic(binary: bin, env: env)
+        step(.repository)
+        switch await restic.probe(repo: repo) {
+        case .notInitialized: return .empty
+        case .failed(let m): return .failed(m)
+        case .ok:
+            // The whole repository, unfiltered: an adopted or external repository's snapshots are all real.
+            do {
+                let snaps = try await restic.snapshots(repo: repo)
+                return .existing(total: snaps.count, hosts: Set(snaps.map(\.hostname)).count, listError: nil)
+            } catch {
+                return .existing(total: nil, hosts: 0, listError: Preflight.firstLine(error.localizedDescription))
+            }
+        }
+    }
+
+    /// One line for the app to parse (tab-separated; a message is always last).
+    nonisolated public static func encode(_ r: Result) -> String {
+        switch r {
+        case .existing(let n, let h, let e): return "RESULT\texisting\t\(n.map(String.init) ?? "")\t\(h)\t\(e ?? "")"
+        case .empty: return "RESULT\tempty"
+        case .failed(let m): return "RESULT\tfailed\t" + m.replacingOccurrences(of: "\n", with: " ")
+        }
+    }
+
+    nonisolated public static func decode(_ line: String) -> Result? {
+        let f = line.components(separatedBy: "\t")
+        guard f.count >= 2, f[0] == "RESULT" else { return nil }
+        switch f[1] {
+        case "existing" where f.count >= 5:
+            return .existing(total: Int(f[2]), hosts: Int(f[3]) ?? 0, listError: f[4].isEmpty ? nil : f[4...].joined(separator: "\t"))
+        case "empty": return .empty
+        case "failed": return .failed(f.dropFirst(2).joined(separator: "\t"))
+        default: return nil
+        }
+    }
+
+    /// `macrest-run init-repo -`: creates the repository with its setup run first. nil on success.
+    public static func initialize(_ repo: Repo, stored: StoredSecrets?, config: Config) async -> String? {
+        guard let bin = Restic.locate(override: config.resticPath) else { return "restic not found" }
+        let use: RepoUse
+        do { use = try await RepoUse.acquire(repo, planID: nil) } catch { return error.localizedDescription }
+        let saved = config.repositories.contains { $0.key == repo.key && $0.flags == repo.flags }
+        var problem: String?
+        do {
+            let env = try ResticEnv.make(repo: repo, base: ProcessInfo.processInfo.environment, stored: stored, readSlots: saved)
+            try await Restic(binary: bin, env: env).initRepo(repo: repo)
+        } catch { problem = error.localizedDescription }
+        _ = await use.release(planID: nil)
+        return problem
+    }
+}
+
+/// Things worth knowing before a backup that don't stop it (DECISIONS 30): sparse disk images restic will read in
+/// full, and other volumes inside a source when "stay on the source's volume" is off. Found with a bounded walk that
+/// honours the plan's excludes, so a huge home folder can't stall preflight.
+public enum HeadsUp {
+    public struct Item: Equatable {
+        public enum Kind: String { case sparse, mount }
+        public let kind: Kind
+        public let path: String
+        public let logical: Int64
+        public let onDisk: Int64
+        public init(kind: Kind, path: String, logical: Int64, onDisk: Int64) {
+            self.kind = kind; self.path = path; self.logical = logical; self.onDisk = onDisk
+        }
+    }
+
+    /// Logical size ≥ 10 GB with under 10% allocated: restic reads every byte (zeros), so it costs time, not space.
+    public static func isSparse(logical: Int64, onDisk: Int64) -> Bool {
+        logical >= 10_000_000_000 && onDisk * 10 < logical
+    }
+
+    /// The plan's excludes that are plain paths (patterns are left to restic; this is only an estimate).
+    static func excludedPaths(_ plan: Plan) -> [String] {
+        var out = plan.excludes
+        for f in plan.excludeFiles {
+            let text = (try? String(contentsOfFile: (f as NSString).expandingTildeInPath, encoding: .utf8)) ?? ""
+            out += text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        }
+        return out.filter { $0.hasPrefix("/") || $0.hasPrefix("~") }.map { ParentSelection.normalize($0) }
+    }
+
+    public static func scan(_ plan: Plan, budget: TimeInterval = 10) -> (items: [Item], complete: Bool) {
+        let deadline = Date().addingTimeInterval(budget)
+        let excluded = excludedPaths(plan)
+        func isExcluded(_ p: String) -> Bool { excluded.contains { p == $0 || p.hasPrefix($0 + "/") } }
+        var items: [Item] = []
+        var complete = true
+        for raw in plan.paths {
+            let root = ParentSelection.normalize(raw)
+            var rootStat = stat()
+            guard lstat(root, &rootStat) == 0 else { continue }
+            if !plan.oneFileSystem {
+                // Other volumes mounted inside this source (restic would cross into them).
+                var mounts: UnsafeMutablePointer<statfs>?
+                let n = getmntinfo(&mounts, MNT_NOWAIT)
+                for i in 0..<Int(n) {
+                    var m = mounts![i]
+                    let point = withUnsafePointer(to: &m.f_mntonname) { $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) } }
+                    if point.hasPrefix(root + "/") && !isExcluded(point) {
+                        items.append(Item(kind: .mount, path: point, logical: 0, onDisk: 0))
+                    }
+                }
+            }
+            guard let walker = FileManager.default.enumerator(atPath: root) else { continue }
+            while let rel = walker.nextObject() as? String {
+                if Date() > deadline { complete = false; break }
+                let path = root + "/" + rel
+                if isExcluded(path) { walker.skipDescendants(); continue }
+                var st = stat()
+                guard lstat(path, &st) == 0 else { continue }
+                if (st.st_mode & S_IFMT) == S_IFDIR {
+                    if plan.oneFileSystem && st.st_dev != rootStat.st_dev { walker.skipDescendants() }
+                    continue
+                }
+                guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
+                let logical = Int64(st.st_size), onDisk = Int64(st.st_blocks) * 512
+                if isSparse(logical: logical, onDisk: onDisk) {
+                    items.append(Item(kind: .sparse, path: path, logical: logical, onDisk: onDisk))
+                }
+            }
+            if !complete { break }
+        }
+        return (items, complete)
+    }
+
+    /// "2 sparse disk images (1.1 TB logical, 0.6 GB on disk) will be read in full"
+    public static func summary(_ items: [Item]) -> [String] {
+        var out: [String] = []
+        let sparse = items.filter { $0.kind == .sparse }
+        if !sparse.isEmpty {
+            let l = sparse.reduce(0) { $0 + $1.logical }, d = sparse.reduce(0) { $0 + $1.onDisk }
+            out.append("\(sparse.count) sparse disk image\(sparse.count == 1 ? "" : "s") (\(ActivityTracker.size(l)) logical, "
+                       + (d < 1_000_000 ? "almost nothing" : ActivityTracker.size(d)) + " on disk) will be read in full")
+        }
+        let mounts = items.filter { $0.kind == .mount }
+        if !mounts.isEmpty {
+            out.append("\(mounts.count) other volume\(mounts.count == 1 ? "" : "s") inside the sources will be backed up too (\"Stay on the source’s volume\" is off)")
+        }
+        return out
+    }
+
+    /// One line per item for the app (`macrest-run preflight -`): HEADSUP <kind> <logical> <onDisk> <path>.
+    public static func encode(_ i: Item) -> String { "HEADSUP\t\(i.kind.rawValue)\t\(i.logical)\t\(i.onDisk)\t\(i.path)" }
+    public static func decode(_ line: String) -> Item? {
+        let f = line.components(separatedBy: "\t")
+        guard f.count >= 5, f[0] == "HEADSUP", let k = Item.Kind(rawValue: f[1]), let l = Int64(f[2]), let d = Int64(f[3]) else { return nil }
+        return Item(kind: k, path: f[4...].joined(separator: "\t"), logical: l, onDisk: d)
+    }
 }

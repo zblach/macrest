@@ -185,12 +185,10 @@ struct PlanEditor: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
     private let isNew: Bool
-    private let restoreOnly: Bool
     @State private var plan: Plan
     @State private var pathsText: String
     @State private var excludesText: String
     @State private var excludeFilesText: String
-    @State private var excludeFromFiles: Bool
     @State private var tagsText: String
     @State private var overdueText: String
     /// The repository sheet: an existing one to edit, or a new one.
@@ -198,18 +196,30 @@ struct PlanEditor: View {
     @State private var light = ConnectionLight()
     @State private var step: String?
     @State private var optionsOpen = false
+    /// What the last Test found that won't stop a backup but is worth knowing (sparse images, other volumes).
+    @State private var headsUps: [HeadsUp.Item] = []
     private static let newRepoTag = "\u{0}new"
 
     init(plan: Plan) {
         isNew = plan.id.isEmpty
-        restoreOnly = plan.restoreOnly
+        var plan = plan
+        if plan.id.isEmpty {
+            // New backups: stay on the source's volume, and skip cloud folders whose files are often only
+            // placeholders (reading them makes macOS download them). Visible here, so they can be removed.
+            plan.oneFileSystem = true
+            if plan.excludes.isEmpty { plan.excludes = PlanEditor.defaultExcludes }
+        }
         _plan = State(initialValue: plan)
         _pathsText = State(initialValue: plan.paths.joined(separator: "\n"))
         _excludesText = State(initialValue: plan.excludes.joined(separator: "\n"))
         _excludeFilesText = State(initialValue: plan.excludeFiles.joined(separator: "\n"))
-        _excludeFromFiles = State(initialValue: !plan.excludeFiles.isEmpty)
         _tagsText = State(initialValue: plan.extraTags.joined(separator: ", "))
         _overdueText = State(initialValue: plan.expectedWithinHours.map { String(Int($0)) } ?? "")
+    }
+
+    static var defaultExcludes: [String] {
+        let h = NSHomeDirectory()
+        return [h + "/Library/CloudStorage", h + "/Library/Mobile Documents"]
     }
 
     private var idProblem: String? {
@@ -221,16 +231,16 @@ struct PlanEditor: View {
 
     private var valid: Bool {
         LaunchAgent.isValidID(plan.id) && idProblem == nil && app.config.repository(plan.repositoryID) != nil
-            && (restoreOnly || (!lines(pathsText).isEmpty && plan.schedule.isValid))
+            && !lines(pathsText).isEmpty && plan.schedule.isValid
     }
 
     private func assemble() -> Plan {
         var p = plan
         if let r = app.config.repository(p.repositoryID) { p.repo = r }
-        p.paths = restoreOnly ? [] : lines(pathsText)
+        p.paths = lines(pathsText)
         // Either/or: only the chosen kind is kept.
-        p.excludes = restoreOnly || excludeFromFiles ? [] : lines(excludesText)
-        p.excludeFiles = restoreOnly || !excludeFromFiles ? [] : lines(excludeFilesText)
+        p.excludes = lines(excludesText)
+        p.excludeFiles = lines(excludeFilesText)
         p.extraTags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if let h = Double(overdueText.trimmingCharacters(in: .whitespaces)), h > 0 { p.expectedWithinHours = h } else { p.expectedWithinHours = nil }
         return p
@@ -253,9 +263,9 @@ struct PlanEditor: View {
 
     var body: some View {
         EditorSheet(light: light, step: step, connectedText: "Ready to back up", testTitle: "Test",
-                    optionsCaption: restoreOnly ? nil : "Enabled, ask first, excludes, tags and when to warn.",
+                    optionsCaption: "Enabled, ask first, excludes, tags and when to warn.",
                     optionsOpen: $optionsOpen, saveTitle: "Save", canTest: valid, canSave: valid, busy: light.state == .testing,
-                    width: 600, height: restoreOnly ? 340 : 700, test: test, save: {
+                    width: 600, height: 700, test: test, save: {
                         app.savePlan(assemble()); return true
                     }) {
             Section {
@@ -291,18 +301,40 @@ struct PlanEditor: View {
                     Text("Pick where backups go, or set up a new repository. Location, password and mounting live there and are shared by every backup that uses it.")
                 }
             }
-            if !restoreOnly {
-                Section("When") { ScheduleEditor(schedule: $plan.schedule) }
-                Section("What to back up (one path per line)") {
-                    TextEditor(text: $pathsText).font(.callout.monospaced()).frame(height: 60)
-                    Button("Add Folder…", action: addFolders)
-                }
-                Section("Keep") { RetentionEditor(r: $plan.retention) }
+            Section("When") { ScheduleEditor(schedule: $plan.schedule) }
+            Section("What to back up (one path per line)") {
+                TextEditor(text: $pathsText).font(.callout.monospaced()).frame(height: 60)
+                Button("Add Folder…", action: addFolders)
             }
+            if !headsUps.isEmpty {
+                Section {
+                    ForEach(HeadsUp.summary(headsUps), id: \.self) { Text($0).font(.callout) }
+                    ForEach(headsUps, id: \.path) { item in
+                        HStack {
+                            Text(item.path).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(item.path)
+                            Spacer()
+                            if item.kind == .sparse {
+                                Text("\(ActivityTracker.size(item.logical)) · \(ActivityTracker.size(item.onDisk)) on disk")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Button("Exclude") { exclude(item.path) }.controlSize(.small)
+                        }
+                    }
+                } header: {
+                    Label("Heads-up", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                } footer: {
+                    Text("Sparse disk images take almost no space but restic reads every byte, so they make backups slow. Exclude adds the path to this backup’s excludes.")
+                }
+            }
+            Section("Keep") { RetentionEditor(r: $plan.retention) }
         } options: {
-            if !restoreOnly { options }
+            options
         } extraButtons: {
-            EmptyView()
+            if case .failed(let m) = light.state, m.contains(Privacy.fullDiskAccessHint) {
+                // The one-time fix, right where the test said so: add macrest-run to Full Disk Access.
+                Button("Open Privacy & Security…") { NSWorkspace.shared.open(Privacy.settingsURL) }
+                Button("Show macrest-run") { NSWorkspace.shared.activateFileViewerSelecting([app.runnerURL]) }
+            }
         }
         .onChange(of: inputsKey) { _, k in light.inputsChanged(k) }
         .onAppear { if DemoLaunch.autoTest { DispatchQueue.main.async { test() } } }
@@ -311,14 +343,21 @@ struct PlanEditor: View {
         }
     }
 
+    private func exclude(_ path: String) {
+        if !lines(excludesText).contains(path) { excludesText = (lines(excludesText) + [path]).joined(separator: "\n") }
+        headsUps.removeAll { $0.path == path || $0.path.hasPrefix(path + "/") }
+    }
+
     /// The plan's test: the runner's preflight on the edited plan (setup, destination, server, password, sources).
     private func test() {
         step = nil
+        headsUps = []
         let key = inputsKey
         light.begin(key)
         let p = assemble()
         Task {
-            let problem = await app.testPlan(p) { s in Task { @MainActor in step = s } }
+            let problem = await app.testPlan(p, step: { s in Task { @MainActor in step = s } },
+                                             headsUp: { item in Task { @MainActor in headsUps.append(item) } })
             light.finish(key, error: problem)
             step = nil
         }
@@ -330,18 +369,12 @@ struct PlanEditor: View {
             Toggle("Enabled", isOn: $plan.enabled)
             Toggle("Ask 5 minutes before scheduled runs", isOn: $plan.askFirst)
                 .help("A notification offers Run Now, Postpone 1 Hour or Skip. No answer means it runs.")
-            labelled("Exclude", excludeFromFiles ? "Files of restic patterns, one path per line. Read at backup time, not copied." : "restic patterns, one per line.") {
-                Picker("", selection: $excludeFromFiles) {
-                    Text("Patterns").tag(false)
-                    Text("From file").tag(true)
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 220)
-                if excludeFromFiles {
-                    TextEditor(text: $excludeFilesText).font(.callout.monospaced()).frame(height: 44)
-                    Button("Choose File…", action: addExcludeFiles)
-                } else {
-                    TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 44)
-                }
+            labelled("Exclude", "restic patterns or paths, one per line (Heads-up › Exclude adds here).") {
+                TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 54)
+            }
+            labelled("Exclude files", "Files of restic patterns, one path per line. Read at backup time, not copied.") {
+                TextEditor(text: $excludeFilesText).font(.callout.monospaced()).frame(height: 36)
+                Button("Choose File…", action: addExcludeFiles)
             }
             Toggle("Skip cache folders (CACHEDIR.TAG)", isOn: $plan.excludeCaches)
             Toggle("Stay on the source’s volume", isOn: $plan.oneFileSystem)
@@ -615,9 +648,13 @@ struct RepositoryEditor: View {
         light.begin(key)
         let r = assemble(), s = stored()
         Task {
-            switch await app.testRepository(r, s, step: { step = $0.label + "…" }) {
-            case .existing(let n):
-                connectedText = "Existing repository · \(n) snapshot" + (n == 1 ? "" : "s")
+            switch await app.testRepository(r, s, step: { s in Task { @MainActor in step = s } }) {
+            case .existing(let n?, let hosts, _):
+                connectedText = "Existing repository · \(n) snapshot" + (n == 1 ? "" : "s") + (hosts > 1 ? " · \(hosts) hosts" : "")
+                light.finish(key, error: nil)
+            case .existing(nil, _, let err):
+                // Connected and the password is right, but listing failed: say so instead of showing 0.
+                connectedText = "Existing repository · couldn’t list snapshots: " + (err ?? "unknown error")
                 light.finish(key, error: nil)
             case .empty: light.finishEmpty(key)
             case .failed(let m): light.finish(key, error: m)

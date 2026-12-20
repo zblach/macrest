@@ -339,6 +339,64 @@ Access and Keychain grants are the ones a real backup has. Shared save rule: Sav
 valid; without a green light it asks "Save without a passing test?", so a destination that is offline right now can
 still be saved deliberately. Any edit makes the light untested again.
 
+## 28. Privacy prompts belong to preflight, and to macrest-run
+macOS privacy (TCC) prompts must never appear in the middle of a transfer.
+- **macrest-run answers for itself.** When the app starts macrest-run (restore and the other restic calls, Test for a
+  repository or a plan, Initialize, a demo-mode run) it does so with responsibility disclaimed (posix_spawn +
+  `responsibility_spawnattrs_setdisclaim`), so prompts name macrest-run and grants attach to it: the same signed binary
+  launchd starts for scheduled runs. The repository test and initialize run inside macrest-run (`test-repo`,
+  `init-repo`), so the app itself touches no backup destination, volume or source.
+- **Preflight checks Full Disk Access before touching sources.** If a source is in, or contains, a guarded folder
+  (Desktop, Documents, Downloads, Library incl. iCloud Drive, Pictures, Movies, Music, /Volumes) and macrest-run lacks
+  Full Disk Access (the system's TCC database isn't readable), the run couldn't start with "macrest-run needs Full Disk
+  Access…". In Test, the plan editor offers "Open Privacy & Security…" and "Show macrest-run". A scheduled run records
+  the same reason instead of raising prompts or skipping files.
+- Test Connection reports the repository's total snapshot count (every host) and says so when listing failed, rather
+  than showing 0.
+
+## 29. Repositories have their own place; restore-only plans are gone; delete
+- The sidebar has **Backups** (plans) and **Repositories** (every repository, including ones no backup uses). A
+  repository's page shows its kind, location, which backups use it, what it last showed ("N snapshots · as of …"),
+  its snapshots (browse, restore) and Check; Edit opens the repository sheet.
+- **Restore-only plans are retired**: with repositories as objects they were a repository in disguise. An old config's
+  restore-only plan becomes just its repository (losslessly) and the plan is dropped.
+- **Delete** (context menu or ⌫, always confirmed). A backup: removed from config and launchd (deferred while it runs,
+  as sync already does); its repository, snapshots and history stay. A repository: blocked while backups use it,
+  with the option to delete them together; it removes only macrest's config and the values typed into macrest for it.
+  It never touches the repository's contents and never deletes Keychain items the user picked.
+- **Adopting snapshots from other hosts is parked**: if built, explicit only, counting toward health and never pruned.
+
+## 30. Progress says what restic is doing; the parent is chosen, not guessed
+- **Parent**: restic picks the previous snapshot by host and exact paths, and macrest passes `--host <identity>`, so
+  after a rename or with an earlier script's snapshots it found none and re-read everything (230 GB, nothing new).
+  macrest-run now passes `--parent`: the newest snapshot from any of this install's names with exactly the plan's
+  paths. Read-only; recorded in the run's log.
+- **Phases and activity** come from `restic backup --json -v`: per-file `verbose_status` (action, bytes added to the
+  repository), `status` (totals, current file, `seconds_remaining`), `error`, `summary`; plus macrest-run's own steps
+  (preflight, finding the previous snapshot, retention, teardown). Shown: the phase, "Scanning · N files, X found"
+  without a percentage until restic's totals are final (`seconds_remaining` appears only then), "Checking X against the
+  repository · Y new so far", read rate, new-data rate, files/s, the current file, and on click the last 20
+  new/modified/error lines. The bar never goes backwards.
+- **The freeze**: Foundation's `FileHandle.bytes` serves every reader in a process from one serial queue, so restic's
+  silent stderr starved its stdout until restic exited (the jump when X was pressed). Pipes are now read on their own
+  threads. macrest-run also rewrites the live file every second, and the app re-reads it while a run is active.
+- **Estimates** from the execution log: each run records total files/bytes, data added and duration (`run_stats`);
+  the next run expects the last total and the median of recent additions.
+- **Heads-ups** (never stopping a run): sparse disk images (≥ 10 GB, < 10% allocated) restic reads in full, and other
+  volumes inside a source when "stay on the source's volume" is off, found by a time-bounded walk that honours the
+  excludes. Test lists them with an Exclude button.
+- **Defaults for new backups**: stay on the source's volume; visible excludes for ~/Library/CloudStorage and iCloud
+  Drive (cloud placeholders would be downloaded). The toast's ⓧ now hides it; Stop is a labelled button.
+- Not built yet: `restic diff` counts per run.
+
+## 31. "≈ Y new" from the FSEvents journal
+When a backup starts, macrest-run records the journal's current event ID and each source volume's FSEvents UUID.
+Before the next run it asks FSEvents which directories under the sources changed since then (history only, no
+watching), and stats just those directories' files modified since the mark (allocated size, excludes skipped). That is
+the "≈ Y new (N files changed since the last run)" shown while restic scans. It falls back to history's typical amount
+when the journal can't answer: dropped or must-rescan events, a changed volume UUID, a source on a volume without a
+journal (NFS, SMB, anylinuxfs), or no answer within 10 s. An estimate only: restic still reads everything it would.
+
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
 Snapshots tab shows restic's raw `exit_error` JSON line under the real error; show only the human message.

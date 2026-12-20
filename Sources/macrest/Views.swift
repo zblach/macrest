@@ -3,7 +3,7 @@ import SwiftUI
 import MacrestCore
 
 enum Selection: Hashable {
-    case plan(String), activity
+    case plan(String), repository(String), activity
 }
 
 struct ContentView: View {
@@ -11,6 +11,8 @@ struct ContentView: View {
     @State private var selection: Selection?
     @State private var editing: Plan?
     @State private var editingRepo: Repo?
+    @State private var deletingPlan: Plan?
+    @State private var deletingRepo: Repo?
 
     var body: some View {
         NavigationSplitView {
@@ -18,22 +20,25 @@ struct ContentView: View {
                 Section {
                     ForEach(app.config.plans) { p in
                         let h = app.health(of: p)
-                        let dim = p.restoreOnly || !p.enabled
                         // HStack, not Label: Label pins the icon to the first text line, so it looks small and
                         // off-centre next to a two-line row. Centre it on the whole row instead.
                         HStack(spacing: 10) {
-                            StatusSymbol(name: p.restoreOnly ? "externaldrive" : (p.enabled ? h.symbol : Tone.paused.symbol),
-                                         spinning: p.enabled && !p.restoreOnly && h.spins)
+                            StatusSymbol(name: p.enabled ? h.symbol : Tone.paused.symbol, spinning: p.enabled && h.spins)
                                 .font(.system(size: 19))
-                                .foregroundStyle(p.restoreOnly ? Color.secondary : (dim ? Tone.paused.color : h.color))
+                                .foregroundStyle(p.enabled ? h.color : Tone.paused.color)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p.id)
-                                Text(p.restoreOnly ? "Restore only" : (app.live[p.id]?.step ?? (p.enabled ? p.schedule.summary : "Paused")))
+                                Text(app.live[p.id]?.step ?? (p.enabled ? p.schedule.summary : "Paused"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         .tag(Selection.plan(p.id))
+                        .contextMenu {
+                            Button("Edit…") { editing = p }
+                            Divider()
+                            Button("Delete Backup…", role: .destructive) { deletingPlan = p }
+                        }
                     }
                 } header: {
                     HStack {
@@ -43,17 +48,41 @@ struct ContentView: View {
                     }
                 }
                 .collapsible(false)
+                // Where backups go, listed on their own (also ones no backup uses yet): not mixed in with backups.
+                Section("Repositories") {
+                    ForEach(app.config.repositories, id: \.ref) { r in
+                        HStack(spacing: 10) {
+                            Image(systemName: RepositoryView.symbol(for: r)).font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 24)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(r.displayName).lineLimit(1)
+                                Text(RepositoryView.usage(of: r, in: app.config)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .tag(Selection.repository(r.ref))
+                        .contextMenu {
+                            Button("Edit…") { editingRepo = r }
+                            Divider()
+                            Button("Delete Repository…", role: .destructive) { deletingRepo = r }
+                        }
+                    }
+                }
+                .collapsible(false)
                 Section {
                     Label("Activity", systemImage: "list.bullet.rectangle").tag(Selection.activity)
                 }
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 240)
+            .onDeleteCommand {  // ⌫ on the selected row, always with a confirmation
+                switch selection {
+                case .plan(let id): deletingPlan = app.config.plans.first { $0.id == id }
+                case .repository(let ref): deletingRepo = app.config.repository(ref)
+                default: break
+                }
+            }
             .toolbar {
                 ToolbarItem {
                     Menu {
                         Button("New Backup…") { editing = Plan() }
-                        Button("Open Existing Repository…") { editing = Plan(enabled: false, restoreOnly: true) }
-                        Divider()
                         Button("New Repository…") { editingRepo = Repo() }
                     } label: { Label("Add", systemImage: "plus") }
                 }
@@ -66,6 +95,27 @@ struct ContentView: View {
         }
         .sheet(item: $editing) { PlanEditor(plan: $0).environmentObject(app) }
         .sheet(item: $editingRepo) { RepositoryEditor(repo: $0).environmentObject(app) }
+        .confirmationDialog("Delete backup “\(deletingPlan?.id ?? "")”?", isPresented: Binding(get: { deletingPlan != nil }, set: { if !$0 { deletingPlan = nil } }),
+                            presenting: deletingPlan) { p in
+            Button("Delete Backup", role: .destructive) {
+                if selection == .plan(p.id) { selection = nil }
+                app.deletePlan(p)
+            }
+        } message: { _ in
+            Text("Its schedule is removed. The repository, the snapshots in it and this backup’s history all stay.")
+        }
+        .confirmationDialog(deleteRepoTitle, isPresented: Binding(get: { deletingRepo != nil }, set: { if !$0 { deletingRepo = nil } }),
+                            presenting: deletingRepo) { r in
+            let users = app.config.plans(using: r.ref)
+            Button(users.isEmpty ? "Delete Repository" : "Delete Repository and \(users.count) Backup\(users.count == 1 ? "" : "s")", role: .destructive) {
+                if selection == .repository(r.ref) || users.contains(where: { selection == .plan($0.id) }) { selection = nil }
+                app.deleteRepository(r, cascade: true)
+            }
+        } message: { r in
+            let users = app.config.plans(using: r.ref).map(\.id)
+            Text((users.isEmpty ? "" : "Used by " + users.joined(separator: ", ") + ", which will be deleted too. ")
+                 + "This only removes it from macrest, with any values you typed into macrest for it. Nothing in the repository itself is touched (no snapshots or files are deleted), and Keychain items you picked are left alone.")
+        }
         .onAppear {
             if selection == nil { selection = DemoLaunch.selection }
             if editing == nil, let id = DemoLaunch.editPlan { editing = app.config.plans.first { $0.id == id } }
@@ -89,11 +139,20 @@ struct ContentView: View {
             if let p = app.config.plans.first(where: { $0.id == id }) {
                 PlanView(plan: p) { editing = p }.id(p.id)
             } else { placeholder }
+        case .repository(let ref):
+            if let r = app.config.repository(ref) {
+                RepositoryView(repo: r, edit: { editingRepo = r }, delete: { deletingRepo = r }).id(r.ref)
+            } else { placeholder }
         case .activity:
             OperationList(records: app.history)
         case nil:
             placeholder
         }
+    }
+
+    private var deleteRepoTitle: String {
+        guard let r = deletingRepo else { return "" }
+        return "Delete repository “\(r.displayName)”?"
     }
 
     private var placeholder: some View {
@@ -125,38 +184,34 @@ struct PlanView: View {
     init(plan: Plan, edit: @escaping () -> Void) {
         self.plan = plan
         self.edit = edit
-        _tab = State(initialValue: plan.restoreOnly ? 1 : 0)
+        _tab = State(initialValue: 0)
     }
 
     private var runningThis: Bool { app.isBackingUp(plan) }
 
     var body: some View {
         VStack(spacing: 0) {
-            if !plan.restoreOnly {
-                Picker("", selection: $tab) {
-                    Text("Overview").tag(0)
-                    Text("Snapshots").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 260)
-                .padding(8)
+            Picker("", selection: $tab) {
+                Text("Overview").tag(0)
+                Text("Snapshots").tag(1)
             }
-            if tab == 0 && !plan.restoreOnly { overview } else { SnapshotsView(plan: plan) }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 260)
+            .padding(8)
+            if tab == 0 { overview } else { SnapshotsView(plan: plan) }
         }
         .sheet(item: $logRecord) { LogSheet(record: $0) }
         .navigationTitle(plan.id)
         .toolbar {
             ToolbarItemGroup {
-                if !plan.restoreOnly {
-                    if runningThis {
-                        Button("Stop", systemImage: "stop.fill") { app.stop(plan) }
-                            .disabled(app.live[plan.id]?.stopping == true)
-                            .help("Stop this backup")
-                    } else {
-                        Button("Back Up Now", systemImage: "play.fill") { app.backupNow(plan) }
-                            .help("Back up now")
-                    }
+                if runningThis {
+                    Button("Stop", systemImage: "stop.fill") { app.stop(plan) }
+                        .disabled(app.live[plan.id]?.stopping == true)
+                        .help("Stop this backup")
+                } else {
+                    Button("Back Up Now", systemImage: "play.fill") { app.backupNow(plan) }
+                        .help("Back up now")
                 }
                 Button("Check", systemImage: "checkmark.shield") { app.runCheck(plan) }
                     .help("Check the repository for errors (restic check)")
@@ -166,12 +221,9 @@ struct PlanView: View {
                     .help("Delete this backup")
             }
         }
-        .confirmationDialog("Delete “\(plan.id)”?", isPresented: $confirmDelete) {
-            Button("Delete", role: .destructive) { app.deletePlan(plan) }
-            if !plan.restoreOnly {
-                Button("Stop Backing Up, Keep Restorable") { app.keepRestoreOnly(plan) }
-            }
-        } message: { Text("Snapshots already in the repository are never touched.") }
+        .confirmationDialog("Delete backup “\(plan.id)”?", isPresented: $confirmDelete) {
+            Button("Delete Backup", role: .destructive) { app.deletePlan(plan) }
+        } message: { Text("Its schedule is removed. The repository, the snapshots in it and this backup’s history all stay.") }
     }
 
     private var overview: some View {
@@ -180,9 +232,7 @@ struct PlanView: View {
             Section("Details") {
                 LabeledContent("Repository", value: plan.repo.displayName)
                 if plan.repo.displayName != plan.repo.uri { LabeledContent("Location", value: plan.repo.uri) }
-                if !plan.restoreOnly {
-                    LabeledContent("Snapshots", value: app.snapshotSummary(plan) ?? "Not checked yet · open Snapshots to look")
-                }
+                LabeledContent("Snapshots", value: app.snapshotSummary(plan) ?? "Not checked yet · open Snapshots to look")
                 LabeledContent("Paths") {
                     VStack(alignment: .trailing) {
                         ForEach(plan.paths, id: \.self) { Text($0).font(.callout.monospaced()) }
@@ -223,6 +273,8 @@ struct PlanView: View {
 struct SnapshotsView: View {
     @EnvironmentObject var app: AppState
     let plan: Plan
+    /// A repository's own page: every snapshot, no "this backup" filter.
+    var wholeRepository = false
     @State private var snapshots: [Snapshot] = []
     @State private var selected: Snapshot.ID?
     @State private var loading = false
@@ -233,8 +285,8 @@ struct SnapshotsView: View {
     /// Snapshots that count as this plan's: this install's host names and the plan's tags (the same rule freshness uses).
     private var mine: [Snapshot] { snapshots.filter { FreshnessCheck.matches(plan, $0, hosts: app.identity.all) } }
     /// "This backup" matched nothing although the repository has snapshots: show everything, and say so.
-    private var fellBack: Bool { !plan.restoreOnly && scope == .mine && mine.isEmpty && !snapshots.isEmpty }
-    private var shown: [Snapshot] { plan.restoreOnly || scope == .all || fellBack ? snapshots : mine }
+    private var fellBack: Bool { !wholeRepository && scope == .mine && mine.isEmpty && !snapshots.isEmpty }
+    private var shown: [Snapshot] { wholeRepository || scope == .all || fellBack ? snapshots : mine }
 
     var body: some View {
         VSplitView {
@@ -242,7 +294,7 @@ struct SnapshotsView: View {
                 HStack {
                     Text(plan.repo.uri).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
-                    if !plan.restoreOnly {
+                    if !wholeRepository {
                         Picker("", selection: $scope) {
                             Text("This backup").tag(Scope.mine)
                             Text("Everything in repository").tag(Scope.all)
@@ -292,6 +344,76 @@ struct SnapshotsView: View {
             snapshots = []
         }
         selected = nil
+    }
+}
+
+/// A repository's page: what it is, which backups use it, what it last showed, and its snapshots (browse, restore,
+/// check). Snapshots are listed live only when this page is opened (DECISIONS 26).
+struct RepositoryView: View {
+    @EnvironmentObject var app: AppState
+    let repo: Repo
+    let edit: () -> Void
+    let delete: () -> Void
+    @State private var tab = 0
+
+    static func symbol(for r: Repo) -> String {
+        switch RepoLocation(uri: r.uri).backend {
+        case .local: return r.uri.hasPrefix("/Volumes/") ? "externaldrive" : "internaldrive"
+        case .sftp, .rest: return "server.rack"
+        case .s3, .b2, .rclone, .other: return "cloud"
+        }
+    }
+
+    static func usage(of r: Repo, in config: Config) -> String {
+        let n = config.plans(using: r.ref).count
+        return n == 0 ? "Not used by a backup" : "Used by \(n) backup\(n == 1 ? "" : "s")"
+    }
+
+    /// The repository as a plan-shaped value for the snapshot browser (its filter is off on this page).
+    private var browsing: Plan { Plan(id: repo.displayName, repo: repo) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $tab) {
+                Text("Overview").tag(0)
+                Text("Snapshots").tag(1)
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 260).padding(8)
+            if tab == 0 { overview } else { SnapshotsView(plan: browsing, wholeRepository: true) }
+        }
+        .navigationTitle(repo.displayName)
+        .toolbar {
+            ToolbarItemGroup {
+                Button("Check", systemImage: "checkmark.shield") { app.runCheck(browsing) }
+                    .help("Check the repository for errors (restic check)")
+                Button("Edit", systemImage: "pencil", action: edit).help("Edit this repository")
+                Button("Delete", systemImage: "trash", role: .destructive, action: delete).help("Remove this repository from macrest")
+            }
+        }
+    }
+
+    private var overview: some View {
+        Form {
+            Section("Repository") {
+                LabeledContent("Kind", value: RepoLocation(uri: repo.uri).backend.rawValue)
+                LabeledContent("Location") { Text(repo.uri).font(.callout.monospaced()).textSelection(.enabled) }
+                LabeledContent("Snapshots", value: app.repositorySummary(repo) ?? "Not listed yet · open Snapshots to look")
+                if repo.hasHooks {
+                    LabeledContent("Setup", value: repo.setupCommand.isEmpty ? "None" : repo.setupCommand)
+                    LabeledContent("Teardown", value: repo.teardownCommand.isEmpty ? "None" : repo.teardownCommand)
+                }
+            }
+            Section("Used by") {
+                let users = app.config.plans(using: repo.ref)
+                if users.isEmpty {
+                    Text("No backup writes here. You can still browse and restore its snapshots.").foregroundStyle(.secondary)
+                }
+                ForEach(users) { p in
+                    LabeledContent(p.id, value: p.enabled ? p.schedule.summary : "Paused")
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 
@@ -386,7 +508,9 @@ enum DemoLaunch {
     private static var demo: Bool { !(env["MACREST_HOME"] ?? "").isEmpty }
     static var selection: Selection? {
         guard demo, let s = env["MACREST_SELECT"], !s.isEmpty else { return nil }
-        return s == "activity" ? .activity : .plan(s)
+        if s == "activity" { return .activity }
+        if s.hasPrefix("repo:") { return .repository(String(s.dropFirst(5))) }
+        return .plan(s)
     }
     static var showLegend: Bool { demo && env["MACREST_LEGEND"] == "1" }
     /// MACREST_EDIT=<plan id> opens its editor; MACREST_EDIT_TEST=1 also presses Test Connection.
@@ -410,6 +534,8 @@ enum DemoLaunch {
 struct StatusCard: View {
     @EnvironmentObject var app: AppState
     let plan: Plan
+    /// Click a running card to see restic's recent lines (new and modified files, errors) live.
+    @State private var expanded = false
 
     private var lastSuccess: OperationRecord? {
         app.history.first { $0.planID == plan.id && $0.kind == .backup && $0.status == .success }
@@ -422,12 +548,13 @@ struct StatusCard: View {
         let rel = RelativeDateTimeFormatter()
         switch app.health(of: plan) {
         case .running, .queued:
-            let p = app.liveProgress(plan)
-            let pct = p.map { $0.totalBytes > 0 ? " · \(Int($0.percent * 100))%" : "" } ?? ""
             let since = app.live[plan.id].map { "Started " + rel.localizedString(for: $0.start, relativeTo: Date()) } ?? "Starting"
-            // State + status: while preflight runs, say which step.
+            // State + status: what macrest (preflight, parent, retention) or restic is doing right now.
             if let step = app.live[plan.id]?.step { return ("Running", step + " · " + since, "arrow.triangle.2.circlepath", Tone.busy.color) }
-            return ("Running", since + pct, "arrow.triangle.2.circlepath", Tone.busy.color)
+            guard let p = app.liveProgress(plan) else { return ("Running", since, "arrow.triangle.2.circlepath", Tone.busy.color) }
+            let activity = ProgressText.activity(p)
+            return ("Running", ProgressText.headline(p) + (activity.isEmpty ? "" : "\n" + activity) + "\n" + since,
+                    "arrow.triangle.2.circlepath", Tone.busy.color)
         case .stopping:
             return ("Stopping…", "Waiting for restic to exit", "stop.circle", Tone.busy.color)
         case .ok(let d):
@@ -461,12 +588,32 @@ struct StatusCard: View {
         let c = content
         HStack(spacing: 12) {
             StatusSymbol(name: c.symbol, spinning: app.health(of: plan).spins).font(.system(size: 26)).foregroundStyle(c.color)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(c.title).font(.headline)
-                Text(c.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
+                Text(c.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(4)
+                if let p = app.liveProgress(plan), app.live[plan.id]?.step == nil {
+                    if let f = ProgressText.fraction(p) { ProgressView(value: f) } else { ProgressView().progressViewStyle(.linear) }
+                    if let file = p.currentFile {
+                        Text(file).font(.caption.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
+                    }
+                    if expanded {
+                        VStack(alignment: .leading, spacing: 1) {
+                            if let parent = p.parent { Text("compared against " + parent).font(.caption).foregroundStyle(.secondary) }
+                            ForEach(Array((p.recent ?? []).enumerated()), id: \.offset) { _, line in
+                                Text(line).font(.caption.monospaced()).foregroundStyle(line.hasPrefix("!") ? Color.orange : .secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }
+                            if (p.recent ?? []).isEmpty { Text("No new or changed files yet.").font(.caption).foregroundStyle(.tertiary) }
+                        }
+                        .textSelection(.enabled)
+                        .padding(.top, 2)
+                    }
+                }
             }
             Spacer()
         }
+        .contentShape(Rectangle())
+        .onTapGesture { if app.liveProgress(plan) != nil { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } }
         .padding(14)
         .background(c.color.opacity(0.13), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(c.color.opacity(0.35)))

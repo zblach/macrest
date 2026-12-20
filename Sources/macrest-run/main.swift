@@ -15,6 +15,26 @@ if args.count >= 3, args[1] == "seed-demo" {  // UI fixture: macrest-run seed-de
 if args.count >= 2, args[1] == "restic" {  // the app's restic, secrets resolved here: macrest-run restic <args…>
     ResticBroker.exec(args: Array(args.dropFirst(2)))
 }
+if args.count >= 3, ["test-repo", "init-repo"].contains(args[1]) {  // the app's repository Test / Initialize
+    guard let (repo, stored) = ResticBroker.requested(ProcessInfo.processInfo.environment) else {
+        print(RepositoryTest.encode(.failed("no repository given"))); exit(2)
+    }
+    let verb = args[1]
+    Task { @MainActor in
+        let config = ConfigStore.load()
+        if verb == "test-repo" {
+            let r = await RepositoryTest.run(repo, stored: stored, config: config) { print($0.label); fflush(stdout) }
+            print(RepositoryTest.encode(r)); fflush(stdout)
+            exit(0)
+        } else {
+            if let problem = await RepositoryTest.initialize(repo, stored: stored, config: config) {
+                print(problem); exit(1)
+            }
+            exit(0)
+        }
+    }
+    dispatchMain()
+}
 if args.count >= 4, args[1] == "secret" {  // macrest's own Keychain slots: macrest-run secret set|delete <account>
     exit(SecretSlots.main(Array(args.dropFirst(2))))
 }

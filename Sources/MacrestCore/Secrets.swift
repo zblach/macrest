@@ -156,6 +156,12 @@ public enum ResticBroker {
         return env
     }
 
+    /// The repository (and typed values) the app sent, for the runner's `test-repo` and `init-repo`.
+    public static func requested(_ environment: [String: String]) -> (Repo, StoredSecrets?)? {
+        guard let rj = environment[repoKey], let repo = try? JSONDecoder().decode(Repo.self, from: Data(rj.utf8)) else { return nil }
+        return (repo, environment[storedKey].flatMap { try? JSONDecoder().decode(StoredSecrets.self, from: Data($0.utf8)) })
+    }
+
     /// In the runner: the restic binary, argv and environment (secrets resolved, request keys removed).
     public static func prepare(args: [String], environment: [String: String], config: Config = ConfigStore.load()) throws
         -> (binary: String, argv: [String], env: [String: String]) {

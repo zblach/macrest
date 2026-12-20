@@ -13,17 +13,22 @@ public struct ResticResult { public let status: Int32; public let stderr: String
 public final class ResticJob {
     /// The child to terminate on Stop: restic, or a setup command while preflight runs.
     var process: Process?
+    /// The same, when the app started macrest-run as its own responsible process.
+    var spawned: SpawnedProcess?
+    /// How long Stop waits after SIGINT before SIGTERM (and as long again before SIGKILL). restic gets time to
+    /// remove its lock; a setup command's background children ignore SIGINT, so hooks use a short grace.
+    var stopGrace: TimeInterval = 10
     public private(set) var cancelled = false
     public init() {}
-    public func cancel() { cancelled = true; process?.terminate() }
+    public func cancel() { cancelled = true; process?.terminate(); spawned?.stop(grace: stopGrace) }
 }
 
 /// All access goes through `with`, under the lock, so it is safe to share across threads.
-final class Locked<T>: @unchecked Sendable {
+public final class Locked<T>: @unchecked Sendable {
     private var v: T
     private let l = NSLock()
-    init(_ v: T) { self.v = v }
-    @discardableResult func with<R>(_ f: (inout T) -> R) -> R { l.lock(); defer { l.unlock() }; return f(&v) }
+    public init(_ v: T) { self.v = v }
+    @discardableResult public func with<R>(_ f: (inout T) -> R) -> R { l.lock(); defer { l.unlock() }; return f(&v) }
 }
 
 public enum ResticDate {
@@ -81,6 +86,30 @@ public struct BackupProgress: Equatable, Codable {
     public var filesDone = 0, totalFiles = 0
     public var bytesDone: Int64 = 0, totalBytes: Int64 = 0
     public var secondsRemaining: Double?
+    // What restic is doing, from its JSON stream (written by macrest-run, rendered by the app and the toast).
+    /// restic has finished walking the sources: totals are final (it reports `seconds_remaining` only from then on).
+    public var scanFinished: Bool?
+    public var phase: String?
+    public var currentFile: String?
+    /// Bytes actually added to the repository so far (sum of `data_size_in_repo` of new and modified files).
+    public var uploadedBytes: Int64?
+    public var changedFiles: Int?
+    public var unchangedFiles: Int?
+    public var errors: Int?
+    public var readBytesPerSec: Double?
+    public var uploadBytesPerSec: Double?
+    public var filesPerSec: Double?
+    /// The last ~20 noteworthy lines: new and modified files, errors.
+    public var recent: [String]?
+    /// The snapshot change detection compares against ("a7862ef2 · Mac · 19 Dec"), or "none".
+    public var parent: String?
+    /// From this plan's earlier runs (the execution log): how much it usually reads, and adds.
+    public var expectedTotalBytes: Int64?
+    public var expectedNewBytes: Int64?
+    /// Where `expectedNewBytes` comes from: "changes since the last run" (FSEvents) or "typical" (history).
+    public var expectedNewBasis: String?
+    /// Highest fraction shown so far: the bar never goes backwards.
+    public var shownFraction: Double?
     public init() {}
 }
 
@@ -89,6 +118,8 @@ public struct BackupSummary: Equatable {
     public var filesNew = 0, filesChanged = 0
     public var dataAdded: Int64 = 0
     public var totalBytesProcessed: Int64 = 0
+    public var filesUnmodified = 0, totalFiles = 0
+    public var totalDuration: Double = 0
     public var incomplete = false
     /// Stderr from the restic run (warnings such as unreadable files), for the run log.
     public var stderr = ""
@@ -99,7 +130,13 @@ public struct BackupSummary: Equatable {
     }
 }
 
-public enum BackupLine { case progress(BackupProgress), summary(BackupSummary), other }
+public enum BackupLine {
+    case progress(BackupProgress), summary(BackupSummary)
+    /// One file (restic -v --json): `action` new/modified/unchanged, `bytesInRepo` what it added to the repository.
+    case file(action: String, item: String, bytesInRepo: Int64)
+    case error(item: String, message: String)
+    case other
+}
 
 public enum ResticParsing {
     struct Raw: Decodable {
@@ -111,6 +148,11 @@ public enum ResticParsing {
         var snapshotId: String?
         var filesNew: Int?, filesChanged: Int?
         var dataAdded: Int64?, totalBytesProcessed: Int64?
+        var filesUnmodified: Int?, totalDuration: Double?
+        var currentFiles: [String]?
+        var action: String?, item: String?, dataSizeInRepo: Int64?
+        struct Err: Decodable { var message: String? }
+        var error: Err?
     }
     static let decoder: JSONDecoder = { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; return d }()
 
@@ -123,12 +165,20 @@ public enum ResticParsing {
             p.filesDone = r.filesDone ?? 0; p.totalFiles = r.totalFiles ?? 0
             p.bytesDone = r.bytesDone ?? 0; p.totalBytes = r.totalBytes ?? 0
             p.secondsRemaining = r.secondsRemaining
+            p.scanFinished = r.secondsRemaining != nil || (r.percentDone ?? 0) >= 1
+            p.currentFile = r.currentFiles?.first
             return .progress(p)
+        case "verbose_status":
+            return .file(action: r.action ?? "", item: r.item ?? "", bytesInRepo: r.dataSizeInRepo ?? 0)
+        case "error":
+            return .error(item: r.item ?? "", message: r.error?.message ?? "error")
         case "summary":
             var s = BackupSummary()
             s.snapshotId = r.snapshotId ?? ""
             s.filesNew = r.filesNew ?? 0; s.filesChanged = r.filesChanged ?? 0
             s.dataAdded = r.dataAdded ?? 0; s.totalBytesProcessed = r.totalBytesProcessed ?? 0
+            s.filesUnmodified = r.filesUnmodified ?? 0; s.totalDuration = r.totalDuration ?? 0
+            s.totalFiles = (r.filesNew ?? 0) + (r.filesChanged ?? 0) + (r.filesUnmodified ?? 0)
             return .summary(s)
         default: return .other
         }
@@ -176,46 +226,43 @@ public struct Restic {
     public func run(_ args: [String], repo: Repo, stored: StoredSecrets? = nil, job: ResticJob? = nil,
                     onStdout: @escaping (String) -> Void = { _ in }) async throws -> ResticResult {
         if job?.cancelled == true { throw CancellationError() }
-        let p = Process()
         let base = ProcessInfo.processInfo.environment
         if let broker = broker {
-            p.executableURL = broker
-            p.arguments = ["restic"] + args  // the runner adds the repository's flags itself
-            p.environment = try ResticBroker.request(repo: repo, stored: stored, base: base)
-        } else {
-            p.executableURL = binary
-            p.arguments = repo.flags + args
-            if let env = env { p.environment = env } else {
-                // Resolving may run a user command (e.g. `op read`), so keep it off the cooperative pool's critical path.
-                p.environment = try await Task.detached { try ResticEnv.make(repo: repo, base: base, stored: stored) }.value
+            // From the app: macrest-run resolves the secrets and becomes restic, started as its own responsible
+            // process so any privacy prompt (a restore into ~/Downloads, say) names macrest-run, not the app.
+            let env = try ResticBroker.request(repo: repo, stored: stored, base: base)
+            let sp = try SpawnedProcess.launch(broker.path, ["restic"] + args, env: env, newProcessGroup: true)  // runner adds flags
+            job?.spawned = sp
+            if job?.cancelled == true { sp.terminate() }
+            return await Self.collect(stdout: sp.stdout, stderr: sp.stderr, onStdout: onStdout) { await sp.wait() }
+        }
+        let env: [String: String]
+        if let e = self.env { env = e } else {
+            // Resolving may run a user command (e.g. `op read`), so keep it off the cooperative pool's critical path.
+            env = try await Task.detached { try ResticEnv.make(repo: repo, base: base, stored: stored) }.value
+        }
+        // Its own process group, so Stop reaches restic's children too (ssh for sftp, rclone); not disclaimed, so any
+        // privacy prompt still belongs to macrest-run, which started it.
+        let sp = try SpawnedProcess.launch(binary.path, repo.flags + args, env: env, disclaimResponsibility: false, newProcessGroup: true)
+        job?.spawned = sp
+        if job?.cancelled == true { sp.stop() }
+        return await Self.collect(stdout: sp.stdout, stderr: sp.stderr, onStdout: onStdout) { await sp.wait() }
+    }
+
+    /// Streams stdout line by line, keeps the tail of stderr, then waits for the exit status.
+    private static func collect(stdout: FileHandle, stderr: FileHandle, onStdout: @escaping (String) -> Void,
+                                status: () async -> Int32) async -> ResticResult {
+        let errText = Locked("")
+        async let errDone: Void = PipeLines.read(stderr) { line in
+            errText.with { s in
+                s += line + "\n"
+                if s.count > 64_000 { s = String(s.suffix(32_000)) }
             }
         }
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out; p.standardError = err
-        p.standardInput = FileHandle.nullDevice
-        job?.process = p
-        // Not waitUntilExit: it spins the current thread's run loop, and after the awaits below this task may resume on
-        // another cooperative thread than the one that launched restic, so the exit is never seen (a hang). The stream
-        // buffers the status, so an exit before we wait is not lost.
-        let (exits, exited) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        p.terminationHandler = { exited.yield($0.terminationStatus); exited.finish() }
-        try p.run()
-
-        let errTask = Task.detached { () -> String in
-            var s = ""
-            do {
-                for try await line in err.fileHandleForReading.bytes.lines {
-                    s += line + "\n"
-                    if s.count > 64_000 { s = String(s.suffix(32_000)) }
-                }
-            } catch {}
-            return s
-        }
-        do { for try await line in out.fileHandleForReading.bytes.lines { onStdout(line) } } catch {}
-        let stderr = await errTask.value
-        var status: Int32 = -1
-        for await s in exits { status = s }
-        return ResticResult(status: status, stderr: stderr)
+        await PipeLines.read(stdout, onLine: onStdout)
+        await errDone
+        let err = errText.with { $0 }
+        return ResticResult(status: await status(), stderr: err)
     }
 
     static func fail(_ r: ResticResult, _ what: String) -> ResticError {
@@ -297,9 +344,13 @@ public struct Restic {
         return a + ["--prune"] + plan.retention.args
     }
 
+    /// `parent`: the snapshot to compare against (chosen by macrest-run, see ParentSelection); `tracker` turns restic's
+    /// stream into phases, rates and recent lines, published at most twice a second through `onProgress`.
     public func backup(plan: Plan, host: String, repo: Repo, stored: StoredSecrets? = nil, job: ResticJob,
+                       parent: String? = nil, tracker: ActivityTracker = ActivityTracker(),
                        onProgress: @escaping (BackupProgress) -> Void) async throws -> BackupSummary {
-        var a = ["backup", "--json", "--retry-lock", "10m", "--host", host, "--tag", plan.tag, "--tag", "created-by:macrest"]
+        var a = ["backup", "--json", "-v", "--retry-lock", "10m", "--host", host, "--tag", plan.tag, "--tag", "created-by:macrest"]
+        if let p = parent { a += ["--parent", p] }
         for t in plan.extraTags { a += ["--tag", t] }
         for e in plan.excludes { a += ["--exclude", e] }
         for f in plan.excludeFiles { a += ["--exclude-file", (f as NSString).expandingTildeInPath] }
@@ -308,11 +359,9 @@ public struct Restic {
         a += plan.paths
         let summary = Locked<BackupSummary?>(nil)
         let r = try await run(a, repo: repo, stored: stored, job: job) { line in
-            switch ResticParsing.parseBackupLine(line) {
-            case .progress(let p): onProgress(p)
-            case .summary(let s): summary.with { $0 = s }
-            case .other: break
-            }
+            let parsed = ResticParsing.parseBackupLine(line)
+            if case .summary(let s) = parsed { summary.with { $0 = s } }
+            if let p = tracker.feed(parsed) { onProgress(p) }
         }
         if job.cancelled { throw CancellationError() }
         // exit 3: snapshot written, but some source files could not be read.

@@ -192,6 +192,138 @@ check(FreshnessCheck.newestKnown(logPlan, observation: nil, history: []) == nil,
 check(FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(27 * 3600)) != .missing
       && !FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(27 * 3600)).isOK, "an old recorded snapshot is overdue")
 
+// MARK: privacy (DECISIONS 28)
+let h = "/Users/zak"
+check(Privacy.isProtected("/Users/zak/Downloads/x", home: h) && Privacy.isProtected("/Users/zak/Documents", home: h)
+      && Privacy.isProtected("~/Desktop".replacingOccurrences(of: "~", with: h), home: h), "Desktop, Documents, Downloads are guarded")
+check(Privacy.isProtected("/Users/zak", home: h) && Privacy.isProtected("/Users", home: h) && Privacy.isProtected("/", home: h),
+      "a folder that contains a guarded one is guarded")
+check(Privacy.isProtected("/Volumes/USB/photos", home: h) && Privacy.isProtected("/Users/zak/Library/Mobile Documents", home: h),
+      "external volumes and iCloud Drive are guarded")
+check(!Privacy.isProtected("/Users/zak/src", home: h) && !Privacy.isProtected("/opt/data", home: h) && !Privacy.isProtected("/Users/zak/Downloadsx", home: h),
+      "ordinary folders are not")
+check(RepositoryTest.decode(RepositoryTest.encode(.existing(total: 212, hosts: 2, listError: nil))) == .existing(total: 212, hosts: 2, listError: nil)
+      && RepositoryTest.decode(RepositoryTest.encode(.existing(total: nil, hosts: 0, listError: "b2: 503"))) == .existing(total: nil, hosts: 0, listError: "b2: 503")
+      && RepositoryTest.decode(RepositoryTest.encode(.failed("wrong\tpassword"))) == .failed("wrong\tpassword")
+      && RepositoryTest.decode(RepositoryTest.encode(.empty)) == .empty, "repository test results survive the trip from macrest-run")
+check(SpawnedProcess.canDisclaim, "responsibility can be disclaimed when starting macrest-run")
+func spawnCheck() async {
+    let sp = try? SpawnedProcess.launch("/bin/sh", ["-c", "echo hello; exit 4"], env: [:])
+    var lines: [String] = []
+    let got = Locked<[String]>([])
+    if let sp { await PipeLines.read(sp.stdout) { l in got.with { $0.append(l) } } }
+    lines = got.with { $0 }
+    let code = await sp?.wait()
+    check(lines == ["hello"] && code == 4, "disclaimed spawn passes output and exit status through (\(lines), \(String(describing: code)))")
+}
+await spawnCheck()
+// A chatty stdout and a silent stderr (restic -v --json): both pipes drain, nothing waits for the other to end.
+func chattyCheck() async {
+    let script = NSTemporaryDirectory() + "macrest-chatty-\(UUID().uuidString).sh"
+    try? "#!/bin/sh\nyes '{\"message_type\":\"verbose_status\",\"action\":\"unchanged\",\"item\":\"/x\"}' | head -n 20000\nsleep 1\n"
+        .write(toFile: script, atomically: true, encoding: .utf8)
+    chmod(script, 0o755)
+    let count = Locked(0)
+    let t0 = Date()
+    let r = try? await Restic(binary: URL(fileURLWithPath: script), env: [:]).run([], repo: Repo(uri: "/r")) { _ in count.with { $0 += 1 } }
+    check(r?.status == 0 && count.with { $0 } == 20000 && Date().timeIntervalSince(t0) < 10,
+          "20,000 lines on stdout with a silent stderr are all read while the process runs (\(count.with { $0 }))")
+    try? FileManager.default.removeItem(atPath: script)
+}
+await chattyCheck()
+
+// MARK: progress (DECISIONS 30)
+func line(_ s: String) -> BackupLine { ResticParsing.parseBackupLine(s) }
+if case .progress(let p) = line(#"{"message_type":"status","percent_done":0.16,"total_files":900,"files_done":10,"total_bytes":106000000,"bytes_done":17000000}"#) {
+    check(p.scanFinished == false, "no seconds_remaining yet: still scanning, totals provisional")
+} else { check(false, "status parses") }
+if case .progress(let p) = line(#"{"message_type":"status","percent_done":0.14,"total_files":2000000,"files_done":10,"total_bytes":267940000000,"bytes_done":36940000000,"seconds_remaining":5400,"current_files":["/Users/z/a.mov"]}"#) {
+    check(p.scanFinished == true && p.currentFile == "/Users/z/a.mov", "seconds_remaining: scan finished; current file kept")
+} else { check(false, "status with eta parses") }
+if case .file(let a, let item, let b) = line(#"{"message_type":"verbose_status","action":"modified","item":"/x/b1","duration":0.01,"data_size":2000000,"data_size_in_repo":2000214}"#) {
+    check(a == "modified" && item == "/x/b1" && b == 2000214, "verbose_status: action, item, bytes added to the repository")
+} else { check(false, "verbose_status parses") }
+if case .error(let item, let m) = line(#"{"message_type":"error","error":{"message":"open /x/secret: permission denied"},"during":"archival","item":"/x/secret"}"#) {
+    check(item == "/x/secret" && m.contains("permission denied"), "error lines are recognised")
+} else { check(false, "error parses") }
+var clockT = Date(timeIntervalSince1970: 1000)
+let tracker = ActivityTracker(parent: "s2 · Mac · 19 Dec", expectedTotalBytes: 230_000_000_000, expectedNewBytes: 1_000_000_000, clock: { clockT })
+check(tracker.snapshot.phase == "Loading the repository index", "before any output: loading the index")
+_ = tracker.feed(line(#"{"message_type":"status","percent_done":0.1,"total_files":500,"files_done":0,"total_bytes":5000000,"bytes_done":500000}"#))
+check(tracker.snapshot.phase == "Scanning" && ProgressText.fraction(tracker.snapshot) == nil && ProgressText.headline(tracker.snapshot).hasPrefix("Scanning · 500 files"),
+      "scanning: no percentage, 'Scanning · N files, X found' (\(ProgressText.headline(tracker.snapshot)))")
+clockT += 2
+_ = tracker.feed(line(#"{"message_type":"status","percent_done":0.5,"total_files":1000,"files_done":500,"total_bytes":10000000,"bytes_done":5000000,"seconds_remaining":30}"#))
+for i in 0..<30 { _ = tracker.feed(line(#"{"message_type":"verbose_status","action":"unchanged","item":"/x/f\#(i)","data_size":0,"data_size_in_repo":0}"#)) }
+check(tracker.snapshot.phase == "Checking unchanged files" && ProgressText.headline(tracker.snapshot).hasPrefix("Checking"),
+      "after the scan, unchanged files: 'Checking … against the repository'")
+clockT += 2
+_ = tracker.feed(line(#"{"message_type":"verbose_status","action":"new","item":"/x/new.bin","data_size":3000000,"data_size_in_repo":2500000}"#))
+check(tracker.snapshot.phase == "Uploading new data" && tracker.snapshot.uploadedBytes == 2_500_000 && tracker.snapshot.recent?.last?.hasPrefix("+ /x/new.bin") == true,
+      "new data: uploading, bytes added counted, shown in recent lines")
+_ = tracker.feed(line(#"{"message_type":"status","percent_done":0.4,"total_files":1000,"files_done":400,"total_bytes":10000000,"bytes_done":4000000,"seconds_remaining":30}"#))
+check(ProgressText.fraction(tracker.snapshot) == 0.5, "the bar never goes backwards")
+clockT += 10
+_ = tracker.feed(line(#"{"message_type":"status","percent_done":0.7,"total_files":1000,"files_done":700,"total_bytes":10000000,"bytes_done":7000000,"seconds_remaining":10}"#))
+check(tracker.snapshot.phase == "Checking unchanged files" && tracker.snapshot.readBytesPerSec != nil, "no upload for a while: back to checking; read rate known")
+for i in 0..<25 { _ = tracker.feed(line(#"{"message_type":"error","error":{"message":"denied"},"item":"/x/e\#(i)"}"#)) }
+check(tracker.snapshot.errors == 25 && tracker.snapshot.recent?.count == 20, "errors counted; recent lines capped at 20")
+_ = tracker.feed(line(#"{"message_type":"summary","files_new":1,"data_added":2500000,"total_bytes_processed":10000000,"total_duration":12.5}"#))
+check(tracker.snapshot.phase == "Saving the snapshot", "summary: saving the snapshot")
+let snapsP = try! Restic.decoder.decode([Snapshot].self, from: Data(#"""
+[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/Users/zak"],"hostname":"Mac","id":"old","short_id":"old"},
+ {"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/Users/zak/"],"hostname":"Mac","id":"newer","short_id":"newer"},
+ {"time":"2026-12-20T10:00:00Z","tree":"t","paths":["/Users/zak","/opt"],"hostname":"M5","id":"otherpaths","short_id":"otherpaths"},
+ {"time":"2026-12-20T11:00:00Z","tree":"t","paths":["/Users/zak"],"hostname":"stranger","id":"foreign","short_id":"foreign"}]
+"""#.utf8))
+let zak = Plan(id: "z", repo: Repo(uri: "/r"), paths: ["/Users/zak"])
+check(ParentSelection.choose(zak, snapshots: snapsP, hosts: ["M5", "Mac"])?.id == "newer", "parent: newest of this install's names with exactly the plan's paths")
+check(ParentSelection.choose(zak, snapshots: snapsP, hosts: ["M5"]) == nil, "parent: nothing from this install's names → none (restic decides)")
+check(ParentSelection.choose(Plan(id: "y", repo: Repo(uri: "/r"), paths: ["/Users/zak", "/opt"]), snapshots: snapsP, hosts: ["M5"])?.id == "otherpaths",
+      "parent: paths must match exactly")
+let est = RunStats.expectation([10, 30, 20, 1000, 25].enumerated().map { RunStats(planID: "z", at: Date(timeIntervalSince1970: Double(100 - $0.offset)), totalFiles: 1, totalBytes: 500 + Int64($0.offset), dataAdded: Int64($0.element), duration: 1) })
+check(est?.total == 500 && est?.new == 25, "estimate: last run's size, median of what recent runs added")
+
+// MARK: heads-ups: sparse files (DECISIONS 30)
+check(HeadsUp.isSparse(logical: 550_000_000_000, onDisk: 300_000_000) && !HeadsUp.isSparse(logical: 20_000_000_000, onDisk: 19_000_000_000)
+      && !HeadsUp.isSparse(logical: 5_000_000_000, onDisk: 0), "sparse: ≥ 10 GB logical with under 10% on disk")
+let sparseDir = home + "/sparse-src"
+try? FileManager.default.createDirectory(atPath: sparseDir + "/vm", withIntermediateDirectories: true)
+let sparseFD = open(sparseDir + "/vm/disk.img", O_CREAT | O_RDWR, 0o600); _ = ftruncate(sparseFD, 50_000_000_000); close(sparseFD)
+try? "small".write(toFile: sparseDir + "/note.txt", atomically: true, encoding: .utf8)
+let found = HeadsUp.scan(Plan(id: "s", repo: Repo(uri: "/r"), paths: [sparseDir], oneFileSystem: true))
+check(found.complete && found.items.map(\.path) == [sparseDir + "/vm/disk.img"] && found.items.first?.logical == 50_000_000_000,
+      "a fabricated 50 GB sparse file is found (\(found.items.map(\.path)))")
+check(HeadsUp.summary(found.items).first?.hasPrefix("1 sparse disk image (50 GB logical") == true, "heads-up wording: \(HeadsUp.summary(found.items))")
+let skipped = HeadsUp.scan(Plan(id: "s", repo: Repo(uri: "/r"), paths: [sparseDir], excludes: [sparseDir + "/vm"], oneFileSystem: true))
+check(skipped.items.isEmpty, "an excluded folder is not walked")
+check(HeadsUp.decode(HeadsUp.encode(found.items[0])) == found.items[0], "heads-ups survive the trip from macrest-run")
+try? FileManager.default.removeItem(atPath: sparseDir)
+
+// MARK: change estimate from FSEvents (DECISIONS 31)
+func churnCheck() async {
+    let dir = NSHomeDirectory() + "/Library/Caches/macrest-churn-\(UUID().uuidString)"
+    try? FileManager.default.createDirectory(atPath: dir + "/a", withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(atPath: dir + "/b", withIntermediateDirectories: true)
+    try? Data(count: 10_000).write(to: URL(fileURLWithPath: dir + "/b/old.bin"))
+    try? await Task.sleep(nanoseconds: 2_000_000_000)
+    let plan = Plan(id: "c", repo: Repo(uri: "/r"), paths: [dir])
+    let mark = Churn.mark(plan.paths)
+    check(mark.volumes[dir] != nil, "a local volume has an FSEvents journal")
+    try? await Task.sleep(nanoseconds: 1_100_000_000)
+    try? Data(repeating: 7, count: 300_000).write(to: URL(fileURLWithPath: dir + "/a/new.bin"))
+    try? Data(repeating: 8, count: 200_000).write(to: URL(fileURLWithPath: dir + "/a/second.bin"))
+    try? await Task.sleep(nanoseconds: 3_000_000_000)  // let the journal catch up
+    let est = Churn.estimate(plan, since: mark)
+    check(est?.files == 2 && (est?.bytes ?? 0) >= 500_000 && (est?.bytes ?? 0) < 700_000,
+          "changes since the mark: the two new files, not the old one (\(String(describing: est)))")
+    let moved = Churn.Mark(eventID: mark.eventID, at: mark.at, volumes: [dir: "00000000-0000-0000-0000-000000000000"])
+    check(Churn.estimate(plan, since: moved) == nil, "a different volume UUID (journal reset, disk replaced): no estimate, use history")
+    check(!Churn.usable(mark, paths: [dir, "/Volumes/nfs-share"]), "a source with no journal (network, FUSE): no estimate")
+    try? FileManager.default.removeItem(atPath: dir)
+}
+await churnCheck()
+
 // MARK: plan editor logic
 check(RepoLocation.Backend.b2.credentials.filter(\.required).map(\.key) == ["B2_ACCOUNT_ID", "B2_ACCOUNT_KEY"], "B2 needs account id and key")
 check(RepoLocation.Backend.s3.credentials.filter(\.required).map(\.key) == ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
@@ -321,6 +453,30 @@ check(tank?.setupCommand == "anylinuxfs mount tank" && tank?.setupTimeout == 200
       "old config: hooks move to the shared repository, so both plans get them")
 check(legacy?.plans.first { $0.id == "cloud" }?.enabled == false && legacy?.plans.first { $0.id == "zfs-a" }?.paths == ["/a"],
       "old config: plan settings kept")
+// Old restore-only plans become just their repository.
+let roJSON = #"""
+{"plans":[{"id":"archive","repo":{"uri":"b2:old:archive","password":{"keychain":{"service":"b2pw","account":"zak"}}},"enabled":false,"restoreOnly":true},
+          {"id":"live","repo":{"uri":"/Volumes/x/r"},"paths":["/a"]}]}
+"""#
+let ro = try? JSONDecoder().decode(Config.self, from: Data(roJSON.utf8))
+check(ro?.plans.map(\.id) == ["live"] && ro?.repositories.contains { $0.uri == "b2:old:archive" && $0.password == .keychain(service: "b2pw", account: "zak") } == true,
+      "a restore-only plan becomes its repository, losslessly, and the plan goes")
+// Delete rules: blocked while in use; cascade; only macrest's own typed values; history stays.
+var del = Config()
+let typedRepo = Repo(id: "t", uri: "/t", password: .stored, env: ["B2_ACCOUNT_KEY": .stored, "B2_ACCOUNT_ID": .keychain(service: "picked", account: "z")])
+del.plans = [Plan(id: "p1", repo: typedRepo, paths: ["/x"]), Plan(id: "p2", repo: typedRepo, paths: ["/y"])]
+check((try? del.deleteRepository("t", cascade: false)) == nil && del.repositories.count == 1 && del.plans.count == 2,
+      "deleting a repository is refused while backups use it")
+let cascaded = try? del.deleteRepository("t", cascade: true)
+check(cascaded?.plans == ["p1", "p2"] && del.plans.isEmpty && del.repositories.isEmpty, "cascade deletes its backups too")
+check(cascaded?.slots == [typedRepo.key + "/env/B2_ACCOUNT_KEY", typedRepo.key + "/password"],
+      "only macrest's own typed values are deleted, never a picked Keychain item (\(cascaded?.slots ?? []))")
+var shareSlots = Config()
+shareSlots.upsert(typedRepo); var twin = typedRepo; twin.id = "t2"; shareSlots.upsert(twin)
+check((try? shareSlots.deleteRepository("t", cascade: false))?.slots.isEmpty == true, "a slot another repository at the same location uses is kept")
+var keepPlan = Config(); keepPlan.plans = [Plan(id: "gone", repo: typedRepo, paths: ["/x"])]
+keepPlan.deletePlan("gone")
+check(keepPlan.plans.isEmpty && keepPlan.repositories.count == 1, "deleting a backup keeps its repository")
 
 check(Endpoint.of("sftp:user@nas.example:/tank/restic") == .init(host: "nas.example", port: 22), "sftp short form")
 check(Endpoint.of("sftp:nas:/tank") == .init(host: "nas", port: 22), "sftp without user")
@@ -343,6 +499,15 @@ check(Endpoint.target(for: Repo(uri: "sftp://nas:2200//tank"), sshConfig: sshCfg
 check(Endpoint.parseSSHConfig("hostname h\nport 22\nproxyjump none\nproxycommand none\n")! == ("h", 22, false), "ssh -G parse")
 check(Preflight.sourceProblem(["/nonexistent-macrest-source"])?.contains("does not exist") == true, "missing source reported")
 check(Preflight.sourceProblem(["/tmp"]) == nil, "readable source passes")
+/// Whether a process whose command line contains `pattern` is still running.
+func survivors(_ pattern: String) -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    p.arguments = ["-f", pattern]
+    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+    try? p.run(); p.waitUntilExit()
+    return p.terminationStatus == 0
+}
 func hookChecks() async {
     let ok = await Hook.run("true", timeout: 5)
     check(ok == .ok, "hook exit 0 is ok")
@@ -356,6 +521,13 @@ func hookChecks() async {
     check(bg == .ok && Date().timeIntervalSince(t1) < 5, "a hook that leaves a background process returns at once")
     let envd = await Hook.run("test \"$MACREST_PLAN\" = p1", timeout: 5, env: ["MACREST_PLAN": "p1"])
     check(envd == .ok, "hook gets plan env")
+    // Stop takes the whole tree: the command and anything it started.
+    let stopJob = ResticJob()
+    Task { try? await Task.sleep(nanoseconds: 300_000_000); stopJob.cancel() }
+    let stoppedHook = await Hook.run("sleep 31.7 & sleep 31.8", timeout: 20, job: stopJob)
+    try? await Task.sleep(nanoseconds: 3_000_000_000)  // background children ignore SIGINT; SIGTERM follows after 2 s
+    check(stoppedHook == .cancelled && !survivors("sleep 31.7") && !survivors("sleep 31.8"),
+          "stopping a setup command leaves none of its processes running")
 }
 await hookChecks()
 
@@ -388,13 +560,14 @@ func endToEnd() async {
       backup)
         case "$*" in *plan:share*) echo "backup" >> "$MACREST_HOME/share-marks.txt" ;; esac
         case "$*" in *plan:shareslow*) sleep 1 ;; esac
+        case "$*" in *plan:stoptree*) sleep 32.5 & sleep 32.6 ;; esac
         env > "$MACREST_HOME/restic-env.txt"
         echo "$@" > "$MACREST_HOME/restic-args.txt"
         echo '{"message_type":"status","percent_done":0.5,"total_files":2,"files_done":1,"total_bytes":100,"bytes_done":50}'
         echo '{"message_type":"summary","files_new":2,"files_changed":0,"data_added":100,"snapshot_id":"deadbeef"}'
         exit 0 ;;
       snapshots)
-        echo '[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s1","short_id":"s1"},{"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s2","short_id":"s2"},{"time":"2026-12-19T11:00:00Z","tree":"t","paths":["/a"],"hostname":"elsewhere","tags":["plan:e2e"],"id":"s3","short_id":"s3"}]'
+        echo '[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s1","short_id":"s1"},{"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s2","short_id":"s2"},{"time":"2026-12-19T11:00:00Z","tree":"t","paths":["/a"],"hostname":"elsewhere","tags":["plan:e2e"],"id":"s3","short_id":"s3"},{"time":"2026-12-17T09:00:00Z","tree":"t","paths":["'"$MACREST_HOME"'"],"hostname":"'"${MACREST_TEST_PARENT_HOST:-nobody}"'","tags":["laptop-old"],"id":"s4","short_id":"s4"}]'
         exit 0 ;;
       *) exit 0 ;;
     esac
@@ -415,6 +588,12 @@ func endToEnd() async {
     check(sawStart, "onStart fired")
     check(rec?.message.contains("added") == true, "summary recorded")
     check(History.load().first { $0.id == rec?.id }?.status == .success, "finish record in history")
+    let foreign = await RepositoryTest.run(dest, stored: nil, config: cfg) { _ in }
+    check(foreign == .existing(total: 4, hosts: 3, listError: nil),
+          "repository test counts every snapshot, including other hosts' (\(foreign))")
+    var afterDelete = cfg; afterDelete.deletePlan("e2e"); ConfigStore.save(afterDelete)
+    check(History.load().contains { $0.planID == "e2e" }, "a deleted backup's history stays in the log")
+    ConfigStore.save(cfg)
     let obs = History.latestObservations()["e2e"]
     check(obs?.count == 2 && obs?.newest == ResticDate.parse("2026-12-19T10:00:00Z"),
           "a backup records what the repository shows for the plan: this install's matching snapshots (\(String(describing: obs)))")
@@ -426,6 +605,18 @@ func endToEnd() async {
     check(argv.contains("plan:e2e") && argv.contains("laptop"), "extra tags are passed to restic backup")
     check(argv.contains("--host \(HostIdentity.current().name)"), "backup pins --host to the install identity")
     check(argv.contains("--exclude-caches") && !argv.contains("--one-file-system"), "exclude-caches on, one-file-system off by default")
+    check(!argv.contains("--parent"), "no snapshot from this install with these paths: no --parent, restic decides")
+    // A snapshot of the same paths from a name this install answers to (an earlier script, a rename): used as parent.
+    var parentCfg = cfg
+    parentCfg.plans = [Plan(id: "parented", repo: dest, paths: [home])]
+    ConfigStore.save(parentCfg)
+    let knownName = HostIdentity.current().all.last ?? HostIdentity.current().name
+    setenv("MACREST_TEST_PARENT_HOST", knownName, 1)
+    _ = await BackupRunner(planID: "parented").run()
+    let parentArgs = (try? String(contentsOfFile: home + "/restic-args.txt", encoding: .utf8)) ?? ""
+    check(parentArgs.contains(" -v ") && parentArgs.contains("--parent s4"), "backup runs verbose, with the parent picked from a known host (\(parentArgs))")
+    unsetenv("MACREST_TEST_PARENT_HOST")
+    ConfigStore.save(cfg)
 
     // One run reads each secret once, however many times it calls restic (cat config, backup, forget).
     let counter = home + "/secret-reads.txt"
@@ -494,6 +685,32 @@ func endToEnd() async {
     let stopped = await slowRunner.run()
     check(stopped?.status == .cancelled && Date().timeIntervalSince(stopT0) < 5, "Stop during setup cancels promptly (\(String(describing: stopped?.status)))")
     check(FileManager.default.fileExists(atPath: stopMark), "teardown runs after a stop during setup")
+    ConfigStore.save(hooks)
+
+    // Stop during the backup: restic and whatever it started (ssh, rclone) are all gone.
+    var tree = hooks
+    tree.plans = [Plan(id: "stoptree", repo: dest, paths: [home])]
+    ConfigStore.save(tree)
+    let treeRunner = BackupRunner(planID: "stoptree")
+    Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 3_500_000_000)
+        treeRunner.requestStop()
+    }
+    // Meanwhile: the live file keeps being rewritten at least once a second (heartbeat), even while restic is quiet.
+    let cadence = Task { @MainActor () -> [Date] in
+        var seen: [Date] = []
+        for _ in 0..<3 {
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            if let u = RunFiles.active().first(where: { $0.planID == "stoptree" })?.updatedAt { seen.append(u) }
+        }
+        return seen
+    }
+    let treeRun = await treeRunner.run()
+    let beats = await cadence.value
+    check(Set(beats).count >= 2, "the live status is rewritten every second while a run is active (\(beats.count) reads, \(Set(beats).count) distinct)")
+    try? await Task.sleep(nanoseconds: 1_000_000_000)
+    check(treeRun?.status == .cancelled && !survivors("sleep 32.5") && !survivors("sleep 32.6"),
+          "Stop during a backup leaves no restic process or child running (\(String(describing: treeRun?.status)))")
     ConfigStore.save(hooks)
 
     var pfOut: [String] = []
@@ -573,7 +790,8 @@ check(demoRuns.count == 127, "demo history seeded (\(demoRuns.count) rows)")
 check(Set(demoRuns.map(\.status)) == [.success, .failed, .couldntStart, .cancelled, .skipped],
       "demo covers success, failure, couldn't start, skipped and cancelled")
 check(ConfigStore.load().plans.contains { $0.repo.hasHooks }, "demo config includes a repository with a setup command")
-check(ConfigStore.load().plans.contains { $0.restoreOnly }, "demo config includes a restore-only plan")
+check(ConfigStore.load().repositories.contains { r in !ConfigStore.load().plans.contains { $0.repositoryID == r.ref } },
+      "demo config includes a repository no backup uses")
 setenv("MACREST_HOME", home, 1)
 try? FileManager.default.removeItem(atPath: demoHome)
 

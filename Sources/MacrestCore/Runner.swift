@@ -40,7 +40,9 @@ public final class BackupRunner {
     /// Full text of this run, stored with its history row.
     private func logText(_ rec: OperationRecord, detail: String) -> String {
         let f = ISO8601DateFormatter()
-        var text = "macrest backup · plan \(planID)\nstarted: \(f.string(from: rec.start))\nended:   \(f.string(from: rec.end ?? Date()))\nstatus:  \(rec.status.rawValue)\n\n\(rec.message)\n"
+        var text = "macrest backup · plan \(planID)\nstarted: \(f.string(from: rec.start))\nended:   \(f.string(from: rec.end ?? Date()))\nstatus:  \(rec.status.rawValue)\n"
+        for n in logNotes { text += n + "\n" }
+        text += "\n\(rec.message)\n"
         if !detail.isEmpty { text += "\n--- restic stderr ---\n\(detail)\n" }
         return text
     }
@@ -55,7 +57,7 @@ public final class BackupRunner {
     static func validate(_ plan: Plan?, planID: String, config: Config) throws -> (Plan, URL) {
         guard let plan = plan else { throw ResticError(message: "Unknown plan “\(planID)”") }
         guard !plan.repo.uri.isEmpty else { throw ResticError(message: "Plan “\(plan.id)” has no repository configured.") }
-        guard !plan.paths.isEmpty, !plan.restoreOnly else { throw ResticError(message: "Plan “\(plan.id)” has nothing to back up.") }
+        guard !plan.paths.isEmpty else { throw ResticError(message: "Plan “\(plan.id)” has nothing to back up.") }
         guard let bin = Restic.locate(override: config.resticPath) else {
             throw ResticError(message: "restic not found. Install it (brew install restic) or set its path in macrest Settings.")
         }
@@ -69,6 +71,11 @@ public final class BackupRunner {
         }
     }
 
+    /// restic's live activity for the heartbeat to publish even when restic is quiet (a long file, a slow network).
+    private var tracker: ActivityTracker?
+    private var heartbeat: Task<Void, Never>?
+    /// Facts for the run's log (the parent snapshot chosen, …).
+    private var logNotes: [String] = []
     /// The repository's shared setup, held from the halt probe (if it passed) through the end of the run.
     private var repoUse: RepoUse?
 
@@ -121,6 +128,15 @@ public final class BackupRunner {
         let st = RunStatus(opID: rec.id, planID: planID, pid: getpid(), start: rec.start)
         status = st
         RunFiles.write(st)
+        // The live file is rewritten at least once a second, so the app's card never sits on stale numbers.
+        heartbeat = Task { @MainActor [weak self] in
+            while let self = self, !self.finished, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !self.finished else { break }
+                if let t = self.tracker { self.status?.progress = t.snapshot }
+                if let s = self.status { RunFiles.write(s) }
+            }
+        }
         progressHandler = onProgress
         onStart?(rec)
 
@@ -160,13 +176,44 @@ public final class BackupRunner {
                 throw PreflightError(problem)
             }
             if job.cancelled { throw CancellationError() }
+            // Compare against the newest snapshot from any of this install's names with exactly these paths, so a
+            // rename or an earlier script's snapshots don't make restic re-read everything (DECISIONS 30).
+            // Heads-ups (sparse images, other volumes): noted in the run, never stopping it.
+            setStep(.headsUp)
+            let headsUps = HeadsUp.summary(HeadsUp.scan(plan, budget: 10).items)
+            logNotes += headsUps.map { "heads-up: " + $0 }
+            setStep(.parent)
+            let existing = (try? await restic.snapshots(repo: repo)) ?? []
+            let parent = ParentSelection.choose(plan, snapshots: existing, hosts: host.all)
+            logNotes.append("parent: " + ParentSelection.describe(parent))
+            let expected = RunStats.expectation(History.recentStats(planID: plan.id))
+            // What changed since the last run, from the FSEvents journal; history's typical amount when it can't say.
+            var expectedNew = expected?.new, basis: String? = expected == nil ? nil : "typical"
+            if let mark = History.latestMark(planID: plan.id) {
+                setStep(.churn)
+                if let churn = Churn.estimate(plan, since: mark) {
+                    expectedNew = churn.bytes
+                    basis = "\(churn.files) file\(churn.files == 1 ? "" : "s") changed since the last run"
+                    logNotes.append("changes since the last run: \(churn.files) files, \(ActivityTracker.size(churn.bytes)) in \(churn.directories) folders")
+                } else {
+                    logNotes.append("changes since the last run: unknown (journal unavailable), using history")
+                }
+            }
+            let tracker = ActivityTracker(parent: ParentSelection.describe(parent), expectedTotalBytes: expected?.total,
+                                          expectedNewBytes: expectedNew, expectedNewBasis: basis)
+            let startMark = Churn.mark(plan.paths)
+            self.tracker = tracker
             setStep(nil)
-            let sum = try await restic.backup(plan: plan, host: host.name, repo: repo, job: job) { [weak self] p in
+            let sum = try await restic.backup(plan: plan, host: host.name, repo: repo, job: job, parent: parent?.id, tracker: tracker) { [weak self] p in
                 Task { @MainActor in self?.handleProgress(p) }
             }
+            History.recordStats(RunStats(planID: plan.id, at: Date(), totalFiles: sum.totalFiles, totalBytes: sum.totalBytesProcessed,
+                                         dataAdded: sum.dataAdded, duration: sum.totalDuration))
+            History.recordMark(planID: plan.id, startMark)
             detail = sum.stderr
             var msg = sum.text
             if !plan.retention.isEmpty {
+                setStep(.retention)
                 do {
                     try await restic.forget(plan: plan, hosts: host.all, repo: repo, job: job)
                     msg += " · old snapshots pruned"
@@ -177,7 +224,7 @@ public final class BackupRunner {
                 }
             }
             rec.status = .success
-            rec.message = msg
+            rec.message = msg + logNotes.filter { $0.hasPrefix("heads-up: ") }.map { " · " + $0 }.joined()
             // Record what the repository now shows for this plan, with the secrets already in hand, so the app can show
             // health and counts from the log without ever reading a secret at launch (DECISIONS 26).
             if let snaps = try? await restic.snapshots(repo: repo) {
@@ -198,12 +245,14 @@ public final class BackupRunner {
         }
         // Leaving the repository: the last run using it tears down, whatever the outcome. (A failed setup has
         // already torn down inside acquire.)
+        if repoUse?.repo.hasHooks == true { setStep(.teardown) }
         if let use = repoUse, let note = await use.release(planID: planID) {
             rec.message += (rec.message.isEmpty ? "" : " · ") + note
         }
         repoUse = nil
 
         finished = true
+        heartbeat?.cancel()
         transition = HaltPolicy.transition(priorFailures: priorFailures, status: rec.status)
         quiet = !manual && priorFailures >= HaltPolicy.threshold && [.failed, .couldntStart].contains(rec.status)
         overrunTask?.cancel()
@@ -254,6 +303,10 @@ public final class BackupRunner {
             if plan.repo.hasHooks { report(Preflight.Step.setup.label) }
             use = try await RepoUse.acquire(plan.repo, planID: planID)
             problem = await Preflight.checks(plan, restic: try await resolved(bin, plan.repo)) { report($0.label) }
+            if problem == nil {
+                report("Preflight · looking for sparse files and other volumes")
+                for item in HeadsUp.scan(plan, budget: 20).items { report(HeadsUp.encode(item)) }
+            }
         } catch {
             problem = error.localizedDescription
         }

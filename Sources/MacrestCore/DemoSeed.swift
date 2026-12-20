@@ -62,8 +62,8 @@ public enum DemoSeed {
             sched,
             running,
             pool,
-            Plan(id: "demo-archive", repo: archive, enabled: false, restoreOnly: true),
         ]
+        cfg.upsert(archive)  // a repository no backup writes to: kept for browsing and restoring
         // A repository no plan uses yet, at an empty folder: Test Connection says "No repository here" (orange).
         try? FileManager.default.createDirectory(atPath: dir + "/repos/fresh", withIntermediateDirectories: true)
         cfg.upsert(Repo(id: "demo-fresh", name: "Demo fresh folder", uri: dir + "/repos/fresh", password: pw))
