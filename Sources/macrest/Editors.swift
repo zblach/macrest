@@ -57,6 +57,10 @@ struct SecretSourceFields: View {
     @Binding var row: EnvRow
     var allowNone = false
     var valueLabel = "Value"
+    /// A value is already saved for this slot: an empty field keeps it. Only then does the placeholder say so.
+    var hasSaved = false
+    /// Generic-password items (service + account only; secrets are never read), loaded once per field.
+    @State private var items: [(service: String, account: String)] = []
 
     /// A labelled, visibly editable field (bordered, with placeholder).
     private func field(_ label: String, _ text: Binding<String>, prompt: String, secure: Bool = false) -> some View {
@@ -75,22 +79,27 @@ struct SecretSourceFields: View {
         Picker("Source", selection: $row.kind) {
             ForEach(EnvRow.Kind.allCases.filter { allowNone || $0 != .none }) { Text($0.rawValue).tag($0) }
         }
-        .onChange(of: row.kind) { _, k in
-            if k == .keychain && row.account.isEmpty { row.account = NSUserName() }  // the usual account on a personal Mac
-        }
         switch row.kind {
-        case .stored: field(valueLabel, $row.value, prompt: "saved in your Keychain", secure: true)
+        case .stored: field(valueLabel, $row.value, prompt: hasSaved ? "saved — type to replace" : valueLabel.lowercased(), secure: true)
         case .keychain:
-            field("Item name", $row.service, prompt: "the item's Name in Keychain Access (its “service”)")
-            field("Account", $row.account, prompt: NSUserName())
-            Menu("Choose an existing item…") {
-                let items = Keychain.existingItems()
-                if items.isEmpty { Text("No generic passwords found") }
-                ForEach(Array(items.prefix(200).enumerated()), id: \.offset) { _, it in
-                    Button("\(it.service)  ·  \(it.account)") { row.service = it.service; row.account = it.account }
+            // A Keychain item is service + account together; it is picked, never typed, so the link can't break.
+            LabeledContent("Item") {
+                HStack(spacing: 8) {
+                    if row.service.isEmpty {
+                        itemMenu("Choose an Item…")
+                    } else {
+                        Text(KeychainLabel.label(service: row.service, account: row.account, among: items))
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                            .help("Keychain item “\(row.service)”, account “\(row.account)”")
+                        if !items.isEmpty && !items.contains(where: { $0.service == row.service && $0.account == row.account }) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                .help("No such item in your Keychain")
+                        }
+                        itemMenu("Change…")
+                    }
                 }
             }
-            .fixedSize()
+            .onAppear { if items.isEmpty { items = Keychain.existingItems() } }
         case .command:
             LabeledContent("Command") {
                 HStack {
@@ -109,18 +118,64 @@ struct SecretSourceFields: View {
         case .none: EmptyView()
         }
     }
+
+    private func itemMenu(_ title: String) -> some View {
+        Menu(title) {
+            if items.isEmpty { Text("No passwords found in your Keychain") }
+            ForEach(Array(items.prefix(300).enumerated()), id: \.offset) { _, it in
+                Button(KeychainLabel.label(service: it.service, account: it.account, among: items)) {
+                    row.service = it.service; row.account = it.account
+                }
+            }
+        }
+        .fixedSize()
+    }
 }
 
-/// Common backends: which variables restic needs. Rows are added empty; the user picks where each comes from.
-enum BackendTemplates {
-    static let all: [(name: String, keys: [String])] = [
-        ("Backblaze B2", ["B2_ACCOUNT_ID", "B2_ACCOUNT_KEY"]),
-        ("Amazon S3 / S3-compatible", ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]),
-        ("Azure Blob", ["AZURE_ACCOUNT_NAME", "AZURE_ACCOUNT_KEY"]),
-        ("Google Cloud Storage", ["GOOGLE_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS"]),
-        ("Swift / OpenStack", ["OS_AUTH_URL", "OS_USERNAME", "OS_PASSWORD"]),
-    ]
+/// The Test Connection light: a small LED like a stoplight, with a word beside it (colour is never the only signal).
+struct ConnectionLED: View {
+    let state: ConnectionLight.State
+    var step: String?
+    var connectedText = "Connected"
+    @State private var showError = false
+
+    private var look: (Color, String) {
+        switch state {
+        case .untested: return (.orange, "Untested")
+        case .testing: return (.secondary, step ?? "Testing…")
+        case .connected: return (.green, connectedText)
+        case .empty: return (.orange, "No repository here")
+        case .failed(let m): return (.red, m.split(separator: "\n").first.map(String.init) ?? m)
+        }
+    }
+
+    var body: some View {
+        let (color, text) = look
+        HStack(spacing: 6) {
+            if state == .testing {
+                ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 10, height: 10)
+            } else {
+                Circle().fill(color).frame(width: 9, height: 9)
+                    .shadow(color: color.opacity(0.7), radius: 2)
+                    .overlay(Circle().strokeBorder(.black.opacity(0.15), lineWidth: 0.5))
+            }
+            Text(text).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+        }
+        .frame(maxWidth: 260, alignment: .leading)
+        .contentShape(Rectangle())
+        .help({ if case .failed(let m) = state { return m } else { return "" } }())
+        .onTapGesture { if case .failed = state { showError = true } }
+        .popover(isPresented: $showError, arrowEdge: .top) {
+            if case .failed(let m) = state {
+                Text(m).font(.callout).textSelection(.enabled).padding(12).frame(width: 360, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Connection: " + text)
+    }
 }
+
 
 private func lines(_ s: String) -> [String] {
     s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -129,23 +184,21 @@ private func lines(_ s: String) -> [String] {
 struct PlanEditor: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
-    let isNew: Bool
-    let restoreOnly: Bool
-
+    private let isNew: Bool
+    private let restoreOnly: Bool
     @State private var plan: Plan
     @State private var pathsText: String
     @State private var excludesText: String
     @State private var excludeFilesText: String
     @State private var excludeFromFiles: Bool
-    @State private var flagsText: String
     @State private var tagsText: String
     @State private var overdueText: String
-    @State private var setupTimeoutText: String
-    @State private var pwRow: EnvRow
-    @State private var envRows: [EnvRow] = []
-    @State private var status: String?
-    @State private var needsInit = false
-    @State private var busy = false
+    /// The repository sheet: an existing one to edit, or a new one.
+    @State private var repoSheet: Repo?
+    @State private var light = ConnectionLight()
+    @State private var step: String?
+    @State private var optionsOpen = false
+    private static let newRepoTag = "\u{0}new"
 
     init(plan: Plan) {
         isNew = plan.id.isEmpty
@@ -155,11 +208,8 @@ struct PlanEditor: View {
         _excludesText = State(initialValue: plan.excludes.joined(separator: "\n"))
         _excludeFilesText = State(initialValue: plan.excludeFiles.joined(separator: "\n"))
         _excludeFromFiles = State(initialValue: !plan.excludeFiles.isEmpty)
-        _flagsText = State(initialValue: plan.repo.flags.joined(separator: "\n"))
         _tagsText = State(initialValue: plan.extraTags.joined(separator: ", "))
         _overdueText = State(initialValue: plan.expectedWithinHours.map { String(Int($0)) } ?? "")
-        _setupTimeoutText = State(initialValue: String(Int(plan.setupTimeout)))
-        _pwRow = State(initialValue: EnvRow(key: "password", source: plan.repo.password, storedValue: ""))
     }
 
     private var idProblem: String? {
@@ -170,226 +220,138 @@ struct PlanEditor: View {
     }
 
     private var valid: Bool {
-        LaunchAgent.isValidID(plan.id) && idProblem == nil && !plan.repo.uri.isEmpty
+        LaunchAgent.isValidID(plan.id) && idProblem == nil && app.config.repository(plan.repositoryID) != nil
             && (restoreOnly || (!lines(pathsText).isEmpty && plan.schedule.isValid))
     }
 
     private func assemble() -> Plan {
         var p = plan
+        if let r = app.config.repository(p.repositoryID) { p.repo = r }
         p.paths = restoreOnly ? [] : lines(pathsText)
         // Either/or: only the chosen kind is kept.
         p.excludes = restoreOnly || excludeFromFiles ? [] : lines(excludesText)
         p.excludeFiles = restoreOnly || !excludeFromFiles ? [] : lines(excludeFilesText)
-        p.repo.flags = lines(flagsText)
-        p.repo.password = pwRow.source
-        p.repo.env = Dictionary(envRows.filter { !$0.key.isEmpty }.map { ($0.key, $0.source) }, uniquingKeysWith: { _, b in b })
         p.extraTags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if let h = Double(overdueText.trimmingCharacters(in: .whitespaces)), h > 0 { p.expectedWithinHours = h } else { p.expectedWithinHours = nil }
-        p.setupCommand = restoreOnly ? "" : p.setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        p.teardownCommand = restoreOnly ? "" : p.teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let t = Double(setupTimeoutText.trimmingCharacters(in: .whitespaces)), t > 0 { p.setupTimeout = t } else { p.setupTimeout = Plan.defaultSetupTimeout }
         return p
     }
 
-    private func stored() -> StoredSecrets {
-        StoredSecrets(password: pwRow.kind == .stored && !pwRow.value.isEmpty ? pwRow.value : nil,
-                      env: Dictionary(envRows.filter { !$0.key.isEmpty && $0.kind == .stored }.map { ($0.key, $0.value) },
-                                      uniquingKeysWith: { _, b in b }))
+    /// Picker selection; choosing "New Repository…" opens the sheet and leaves the selection where it was.
+    private var repoChoice: Binding<String> {
+        Binding(get: { plan.repositoryID }, set: { v in
+            if v == Self.newRepoTag { repoSheet = Repo() } else { plan.repositoryID = v }
+        })
+    }
+
+    /// Fingerprint of everything the plan's test depends on; any change makes the light untested again.
+    private var inputsKey: Int {
+        var h = Hasher()
+        let p = assemble()
+        h.combine(p.repositoryID); h.combine(p.repo); h.combine(p.paths)
+        return h.finalize()
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section {
-                    TextField("Name", text: $plan.id).disabled(!isNew)
-                    if let p = idProblem { Text(p).font(.caption).foregroundStyle(.red) }
-                    if !restoreOnly {
-                        Toggle("Enabled", isOn: $plan.enabled)
-                        Toggle("Ask 5 minutes before scheduled runs", isOn: $plan.askFirst)
-                            .help("A notification offers Run Now, Postpone 1 Hour or Skip. No answer means it runs.")
+        EditorSheet(light: light, step: step, connectedText: "Ready to back up", testTitle: "Test",
+                    optionsCaption: restoreOnly ? nil : "Enabled, ask first, excludes, tags and when to warn.",
+                    optionsOpen: $optionsOpen, saveTitle: "Save", canTest: valid, canSave: valid, busy: light.state == .testing,
+                    width: 600, height: restoreOnly ? 340 : 700, test: test, save: {
+                        app.savePlan(assemble()); return true
+                    }) {
+            Section {
+                TextField("Name", text: $plan.id, prompt: Text("e.g. documents")).disabled(!isNew)
+                if let p = idProblem { Text(p).font(.caption).foregroundStyle(.red) }
+            }
+            Section {
+                if app.config.repositories.isEmpty {
+                    LabeledContent("Repository") {
+                        Button("Set Up a Repository…") { repoSheet = Repo() }
                     }
-                }
-                if !restoreOnly {
-                    Section("Back up (one path per line)") {
-                        TextEditor(text: $pathsText).font(.callout.monospaced()).frame(height: 60)
-                        Button("Add Folder…", action: addFolders)
-                    }
-                    Section("Exclude") {
-                        Picker("From", selection: $excludeFromFiles) {
-                            Text("Patterns").tag(false)
-                            Text("File").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        if excludeFromFiles {
-                            TextEditor(text: $excludeFilesText).font(.callout.monospaced()).frame(height: 50)
-                            HStack {
-                                Button("Choose File…", action: addExcludeFiles)
-                                Text("One path per line. Read by restic at backup time, not copied.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        } else {
-                            TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 50)
-                            Text("restic patterns, one per line.").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Toggle("Skip cache folders (CACHEDIR.TAG)", isOn: $plan.excludeCaches)
-                        Toggle("Stay on the source’s volume", isOn: $plan.oneFileSystem)
-                            .help("Don't descend into other disks or network mounts found under the backed-up folders.")
-                    }
-                }
-                Section("Destination") {
-                    TextField("Repository", text: $plan.repo.uri,
-                              prompt: Text("/Volumes/Backup/restic, b2:bucket:path, s3:…, sftp:user@host:/path, rclone:remote:path"))
-                }
-                if !restoreOnly {
-                    Section {
-                        labelled("Setup", "Runs before every backup, before the destination is checked, e.g. a command that mounts it. Must be safe to run when already mounted. If it fails, the backup couldn’t start.") {
-                            TextField("", text: $plan.setupCommand, prompt: Text("anylinuxfs mount /dev/disk5 -o zpool=tank"))
-                                .textFieldStyle(.roundedBorder).font(.callout.monospaced())
-                        }
-                        labelled("Give it (seconds)", "How long setup may take before the backup is called off.") {
-                            TextField("", text: $setupTimeoutText).textFieldStyle(.roundedBorder).frame(width: 120)
-                        }
-                        labelled("Teardown", "Runs after every backup, whatever the outcome, e.g. an unmount.") {
-                            TextField("", text: $plan.teardownCommand, prompt: Text("anylinuxfs unmount"))
-                                .textFieldStyle(.roundedBorder).font(.callout.monospaced())
-                        }
-                    } header: {
-                        Text("Before and after (optional)")
-                    } footer: {
-                        Text("Shell commands, with Homebrew on PATH and MACREST_PLAN / MACREST_REPOSITORY set. Test Connection runs setup, the checks and teardown; whether the sources can be read is checked by the runner at backup time, since Full Disk Access belongs to it.")
-                    }
-                }
-                Section("Repository password") {
-                    SecretSourceFields(row: $pwRow, allowNone: true, valueLabel: "Password")
-                }
-                Section {
-                    if envRows.isEmpty {
-                        Text("None. Cloud backends such as B2 or S3 need their keys here; local and SFTP repositories usually don't.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach($envRows) { $row in
+                } else {
+                    LabeledContent("Repository") {
                         HStack {
-                            TextField("Variable", text: $row.key, prompt: Text("B2_ACCOUNT_ID"))
-                                .textFieldStyle(.roundedBorder).font(.callout.monospaced())
-                            Button(role: .destructive) { envRows.removeAll { $0.id == row.id } } label: {
-                                Image(systemName: "minus.circle")
+                            Picker("", selection: repoChoice) {
+                                if plan.repositoryID.isEmpty { Text("Choose…").tag("") }
+                                ForEach(app.config.repositories, id: \.ref) { r in Text(r.displayName).tag(r.ref) }
+                                Divider()
+                                Text("New Repository…").tag(Self.newRepoTag)
                             }
-                            .buttonStyle(.borderless).help("Remove this variable")
+                            .labelsHidden()
+                            Button("Edit…") { repoSheet = app.config.repository(plan.repositoryID) }
+                                .disabled(app.config.repository(plan.repositoryID) == nil)
                         }
-                        SecretSourceFields(row: $row)
-                        Divider()
-                    }
-                    HStack {
-                        Button("Add Variable") { envRows.append(EnvRow()) }
-                        Menu("Add for backend…") {
-                            ForEach(BackendTemplates.all, id: \.name) { t in
-                                Button(t.name) {
-                                    for k in t.keys where !envRows.contains(where: { $0.key == k }) { envRows.append(EnvRow(key: k)) }
-                                }
-                            }
-                        }
-                        .fixedSize()
-                    }
-                } header: {
-                    Text("Backend credentials")
-                } footer: {
-                    Text("Environment variables passed to restic for the destination above.")
-                }
-                if !restoreOnly {
-                    Section("Schedule") { ScheduleEditor(schedule: $plan.schedule) }
-                    Section("Keep") { RetentionEditor(r: $plan.retention) }
-                }
-                Section {
-                    DisclosureGroup("Advanced") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            labelled("Extra restic flags", "One argument per line, e.g. -o then sftp.args=…") {
-                                TextEditor(text: $flagsText).font(.callout.monospaced()).frame(height: 44)
-                            }
-                            if !restoreOnly {
-                                labelled("Tags", "Also tag new snapshots with these (comma-separated), and treat existing snapshots carrying all of them as this backup's. Use this to adopt backups made before macrest.") {
-                                    TextField("", text: $tagsText, prompt: Text("laptop")).textFieldStyle(.roundedBorder)
-                                }
-                                labelled("Warn after (hours)", "Alert when the repository has no snapshot newer than this. Leave empty to derive it from the schedule (currently \(Int(plan.schedule.expectedWindowHours)) h).") {
-                                    TextField("", text: $overdueText, prompt: Text("automatic")).textFieldStyle(.roundedBorder).frame(width: 120)
-                                }
-                            }
-                        }
-                        .padding(.top, 6)
                     }
                 }
-                if let s = status { Text(s).font(.callout).textSelection(.enabled) }
+            } header: {
+                Text("Where to")
+            } footer: {
+                if let r = app.config.repository(plan.repositoryID) {
+                    Text(r.uri).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                } else {
+                    Text("Pick where backups go, or set up a new repository. Location, password and mounting live there and are shared by every backup that uses it.")
+                }
             }
-            .formStyle(.grouped)
-            Divider()
-            HStack {
-                Button("Test Connection") { test() }.disabled(busy || plan.repo.uri.isEmpty)
-                if needsInit { Button("Initialize Repository") { initialize() }.disabled(busy) }
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    app.savePlan(assemble(), stored: stored())
-                    dismiss()
+            if !restoreOnly {
+                Section("When") { ScheduleEditor(schedule: $plan.schedule) }
+                Section("What to back up (one path per line)") {
+                    TextEditor(text: $pathsText).font(.callout.monospaced()).frame(height: 60)
+                    Button("Add Folder…", action: addFolders)
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!valid)
+                Section("Keep") { RetentionEditor(r: $plan.retention) }
             }
-            .padding()
+        } options: {
+            if !restoreOnly { options }
+        } extraButtons: {
+            EmptyView()
         }
-        .frame(width: 640, height: 820)
-        .onAppear {
-            guard !isNew else { return }
-            let repo = plan.repo
-            pwRow = EnvRow(key: "password", source: repo.password,
-                           storedValue: repo.password == .stored ? (Keychain.loadValue(account: repo.key + "/password") ?? "") : "")
-            var values: [String: String] = [:]
-            for (k, src) in repo.env where src == .stored {
-                values[k] = Keychain.loadValue(account: repo.key + "/env/" + k) ?? ""
-            }
-            envRows = repo.env.keys.sorted().map { EnvRow(key: $0, source: repo.env[$0]!, storedValue: values[$0] ?? "") }
+        .onChange(of: inputsKey) { _, k in light.inputsChanged(k) }
+        .onAppear { if DemoLaunch.autoTest { DispatchQueue.main.async { test() } } }
+        .sheet(item: $repoSheet) { r in
+            RepositoryEditor(repo: r) { saved in plan.repositoryID = saved.ref }.environmentObject(app)
         }
     }
 
+    /// The plan's test: the runner's preflight on the edited plan (setup, destination, server, password, sources).
     private func test() {
-        busy = true; status = nil; needsInit = false
-        let p = assemble(), r = p.repo, s = stored()
-        if !p.setupCommand.isEmpty || !p.teardownCommand.isEmpty {
-            // Same preflight as a real run: setup, the checks, teardown.
-            Task {
-                let problem = await app.preflight(p, s) { status = $0.label + "…" }
-                busy = false
-                status = problem.map { "Couldn’t start · " + $0 } ?? "Ready: setup, destination and repository all check out."
-                needsInit = problem?.contains("needs initializing") == true
-            }
-            return
-        }
+        step = nil
+        let key = inputsKey
+        light.begin(key)
+        let p = assemble()
         Task {
-            let res = await app.probe(r, s)
-            busy = false
-            switch res {
-            case .ok: status = "Connected."
-            case .notInitialized: status = "No repository at that location yet."; needsInit = true
-            case .failed(let m): status = m
-            }
+            let problem = await app.testPlan(p) { s in Task { @MainActor in step = s } }
+            light.finish(key, error: problem)
+            step = nil
         }
     }
 
-    private func initialize() {
-        busy = true
-        let r = assemble().repo, s = stored()
-        Task {
-            do { try await app.initRepo(r, s); status = "Repository initialized."; needsInit = false } catch {
-                status = error.localizedDescription
+    /// Everything that has a sensible default, folded away so a new backup is four decisions.
+    @ViewBuilder private var options: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("Enabled", isOn: $plan.enabled)
+            Toggle("Ask 5 minutes before scheduled runs", isOn: $plan.askFirst)
+                .help("A notification offers Run Now, Postpone 1 Hour or Skip. No answer means it runs.")
+            labelled("Exclude", excludeFromFiles ? "Files of restic patterns, one path per line. Read at backup time, not copied." : "restic patterns, one per line.") {
+                Picker("", selection: $excludeFromFiles) {
+                    Text("Patterns").tag(false)
+                    Text("From file").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 220)
+                if excludeFromFiles {
+                    TextEditor(text: $excludeFilesText).font(.callout.monospaced()).frame(height: 44)
+                    Button("Choose File…", action: addExcludeFiles)
+                } else {
+                    TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 44)
+                }
             }
-            busy = false
-        }
-    }
-
-    @ViewBuilder private func labelled<C: View>(_ title: String, _ help: String, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.subheadline.weight(.medium))
-            content()
-            Text(help).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Toggle("Skip cache folders (CACHEDIR.TAG)", isOn: $plan.excludeCaches)
+            Toggle("Stay on the source’s volume", isOn: $plan.oneFileSystem)
+                .help("Don't descend into other disks or network mounts found under the backed-up folders.")
+            labelled("Tags", "Also tag new snapshots with these (comma-separated), and treat existing snapshots carrying all of them as this backup's. Use this to adopt backups made before macrest.") {
+                TextField("", text: $tagsText, prompt: Text("laptop")).textFieldStyle(.roundedBorder)
+            }
+            labelled("Warn after (hours)", "Alert when the repository has no snapshot newer than this. Empty: derived from the schedule (currently \(Int(plan.schedule.expectedWindowHours)) h).") {
+                TextField("", text: $overdueText, prompt: Text("automatic")).textFieldStyle(.roundedBorder).frame(width: 120)
+            }
         }
     }
 
@@ -409,8 +371,275 @@ struct PlanEditor: View {
         p.canChooseFiles = true
         p.allowsMultipleSelection = true
         guard p.runModal() == .OK else { return }
-        let add = p.urls.map(\.path)
-        pathsText = (lines(pathsText) + add).joined(separator: "\n")
+        pathsText = (lines(pathsText) + p.urls.map(\.path)).joined(separator: "\n")
+    }
+}
+
+@ViewBuilder func labelled<C: View>(_ title: String, _ help: String, @ViewBuilder _ content: () -> C) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+        Text(title).font(.subheadline.weight(.medium))
+        content()
+        Text(help).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+extension Repo: Identifiable {}  // `id` (empty for an unsaved repository)
+
+/// Where backups go: backend, location, password and the connection light up front; credentials, flags and the
+/// setup/teardown hooks under Options (DECISIONS 25). Used to set up a new repository and to edit one.
+struct RepositoryEditor: View {
+    @EnvironmentObject var app: AppState
+    @Environment(\.dismiss) private var dismiss
+    private let isNew: Bool
+    private let onSave: (Repo) -> Void
+    @State private var repo: Repo
+    @State private var location: RepoLocation
+    @State private var flagsText: String
+    @State private var setupTimeoutText: String
+    @State private var pwRow: EnvRow
+    /// The kind's credentials (B2 account, S3 keys, …): main form. `envRows` are any other variables: Options.
+    @State private var credRows: [EnvRow]
+    @State private var envRows: [EnvRow]
+    @State private var light = ConnectionLight()
+    @State private var connectedText = "Connected"
+    @State private var step: String?
+    @State private var initializing = false
+    @State private var optionsOpen = DemoLaunch.openOptions
+    private var busy: Bool { initializing || light.state == .testing }
+
+    init(repo: Repo, onSave: @escaping (Repo) -> Void = { _ in }) {
+        isNew = repo.id.isEmpty && repo.uri.isEmpty
+        self.onSave = onSave
+        _repo = State(initialValue: repo)
+        _location = State(initialValue: RepoLocation(uri: repo.uri))
+        _flagsText = State(initialValue: repo.flags.joined(separator: "\n"))
+        _setupTimeoutText = State(initialValue: String(Int(repo.setupTimeout)))
+        // Stored values are never read back into the app (only macrest-run reads secrets): fields start empty,
+        // and empty means keep what is saved.
+        _pwRow = State(initialValue: EnvRow(key: "password", source: repo.password, storedValue: ""))
+        let known = Set(RepoLocation.Backend.allCases.flatMap { $0.credentials.map(\.key) })
+        _credRows = State(initialValue: repo.env.keys.sorted().filter { known.contains($0) }
+            .map { EnvRow(key: $0, source: repo.env[$0]!, storedValue: "") })
+        _envRows = State(initialValue: repo.env.keys.sorted().filter { !known.contains($0) }
+            .map { EnvRow(key: $0, source: repo.env[$0]!, storedValue: "") })
+    }
+
+    /// The row for one of the kind's credentials, created on first use (a typed value is the default source).
+    private func credRow(_ key: String) -> Binding<EnvRow> {
+        if !credRows.contains(where: { $0.key == key }) {
+            DispatchQueue.main.async { if !credRows.contains(where: { $0.key == key }) { credRows.append(EnvRow(key: key)) } }
+        }
+        return Binding(get: { credRows.first { $0.key == key } ?? EnvRow(key: key) },
+                       set: { v in if let i = credRows.firstIndex(where: { $0.key == key }) { credRows[i] = v } else { credRows.append(v) } })
+    }
+
+    /// The credentials of the current kind that will be saved: required ones always, optional ones once filled in.
+    private var activeCreds: [EnvRow] {
+        location.backend.credentials.compactMap { c in
+            guard let r = credRows.first(where: { $0.key == c.key }) else { return nil }
+            return c.required || r.kind != .none && !(r.kind == .stored && r.value.isEmpty && repo.env[c.key] != .stored) ? r : nil
+        }
+    }
+
+    private func configured(_ r: EnvRow) -> Bool {
+        switch r.kind {
+        case .none: return false
+        case .stored: return !r.value.isEmpty || repo.env[r.key] == .stored  // empty keeps a saved value
+        case .keychain: return !r.service.isEmpty
+        case .command, .file: return !r.value.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+    }
+
+    /// Required credentials of the kind that are not set yet (Save waits for them).
+    private var missingCreds: [String] {
+        location.backend.credentials.filter { c in c.required && !(credRows.first { $0.key == c.key }.map(configured) ?? false) }.map(\.label)
+    }
+
+    private func assemble() -> Repo {
+        var r = repo
+        if r.id.isEmpty { r.id = "repo-" + UUID().uuidString.prefix(8).lowercased() }
+        r.uri = location.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.name.trimmingCharacters(in: .whitespaces).isEmpty { r.name = "" }
+        r.flags = lines(flagsText)
+        r.password = pwRow.source
+        // Extra variables without a name or a value are dropped (an empty typed value keeps one already saved).
+        let extras = envRows.filter { r in
+            !r.key.trimmingCharacters(in: .whitespaces).isEmpty && (r.kind != .stored || !r.value.isEmpty || repo.env[r.key] == .stored)
+                && (r.kind == .stored || configured(r))
+        }
+        r.env = Dictionary((activeCreds + extras).map { ($0.key, $0.source) }, uniquingKeysWith: { _, b in b })
+        r.setupCommand = r.setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        r.teardownCommand = r.teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let t = Double(setupTimeoutText.trimmingCharacters(in: .whitespaces)), t > 0 { r.setupTimeout = t } else { r.setupTimeout = Repo.defaultSetupTimeout }
+        return r
+    }
+
+    private func stored() -> StoredSecrets {
+        StoredSecrets(password: pwRow.kind == .stored && !pwRow.value.isEmpty ? pwRow.value : nil,
+                      env: Dictionary((activeCreds + envRows).filter { !$0.key.isEmpty && $0.kind == .stored && !$0.value.isEmpty }.map { ($0.key, $0.value) },
+                                      uniquingKeysWith: { _, b in b }))
+    }
+
+    /// Fingerprint of everything Test Connection depends on; any change makes the light untested again.
+    private var inputsKey: Int {
+        var h = Hasher()
+        var r = assemble(); r.id = ""; r.name = ""
+        h.combine(r); h.combine(stored())
+        return h.finalize()
+    }
+
+    private var valid: Bool { !location.uri.trimmingCharacters(in: .whitespaces).isEmpty && missingCreds.isEmpty }
+
+    var body: some View {
+        EditorSheet(light: light, step: step, connectedText: connectedText, testTitle: "Test Connection",
+                    optionsCaption: "Extra environment variables, extra restic flags, and commands that mount the destination before a backup.",
+                    optionsOpen: $optionsOpen, saveTitle: isNew ? "Add" : "Save", canTest: valid, canSave: valid, busy: busy,
+                    width: 600, height: 620, test: test, save: {
+                        let r = assemble()
+                        guard app.saveRepository(r, stored: stored()) else { return false }
+                        onSave(r); return true
+                    }) {
+            Section {
+                TextField("Name", text: $repo.name, prompt: Text(location.uri.isEmpty ? "e.g. NAS pool" : location.uri))
+                Picker("Kind", selection: $location.backend) {
+                    ForEach(RepoLocation.Backend.allCases) { Text($0.rawValue).tag($0) }
+                }
+                locationFields
+            } header: {
+                Text(isNew ? "New repository" : "Repository")
+            } footer: {
+                if !location.uri.isEmpty { Text(location.uri).font(.caption.monospaced()).textSelection(.enabled) }
+            }
+            Section("Repository password") {
+                SecretSourceFields(row: $pwRow, allowNone: true, valueLabel: "Password", hasSaved: repo.password == .stored && !isNew)
+            }
+            if !location.backend.credentials.isEmpty {
+                Section {
+                    ForEach(location.backend.credentials, id: \.key) { c in
+                        Text(c.label + (c.required ? "" : " (optional)")).font(.subheadline.weight(.semibold))
+                        SecretSourceFields(row: credRow(c.key), allowNone: !c.required, valueLabel: c.label,
+                                           hasSaved: repo.env[c.key] == .stored)
+                    }
+                } header: {
+                    Text("\(location.backend.rawValue) credentials")
+                } footer: {
+                    if !missingCreds.isEmpty { Text("Needed before saving: " + missingCreds.joined(separator: ", ")) }
+                }
+            }
+        } options: {
+            options
+        } extraButtons: {
+            if light.state == .empty { Button("Initialize Repository") { initialize() }.disabled(busy) }
+        }
+        .onChange(of: inputsKey) { _, k in light.inputsChanged(k) }
+        .onAppear { if DemoLaunch.autoTest { DispatchQueue.main.async { test() } } }
+    }
+
+    @ViewBuilder private var locationFields: some View {
+        switch location.backend {
+        case .local:
+            LabeledContent("Folder") {
+                HStack {
+                    TextField("", text: $location.path, prompt: Text("/Volumes/Backup/restic")).textFieldStyle(.roundedBorder)
+                    Button("Choose…", action: chooseFolder)
+                }
+            }
+        case .sftp:
+            TextField("Host", text: $location.host, prompt: Text("nas.local, or a Host from ~/.ssh/config"))
+            TextField("User", text: $location.user, prompt: Text("optional"))
+            TextField("Path", text: $location.path, prompt: Text("/tank/restic"))
+        case .rest:
+            TextField("URL", text: $location.url, prompt: Text("https://user:pass@host:8000/repo"))
+        case .s3:
+            TextField("Endpoint", text: $location.host, prompt: Text("s3.amazonaws.com"))
+            TextField("Bucket", text: $location.bucket)
+            TextField("Path", text: $location.path, prompt: Text("optional"))
+        case .b2:
+            TextField("Bucket", text: $location.bucket)
+            TextField("Path", text: $location.path, prompt: Text("restic"))
+        case .rclone:
+            TextField("Remote", text: $location.bucket, prompt: Text("a remote from rclone config"))
+            TextField("Path", text: $location.path)
+        case .other:
+            TextField("Repository", text: $location.url, prompt: Text("azure:container:/path, gs:bucket:/path, …"))
+        }
+    }
+
+    @ViewBuilder private var options: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            labelled("Extra environment variables", "Passed to restic as well, for backends or settings the form above doesn't cover.") {
+                // One compact row per variable, by id (not by index), so removing any row, saved or not, is safe.
+                // Nothing here is saved until Save; Cancel drops every change.
+                VStack(spacing: 0) {
+                    ForEach(envRows) { row in
+                        EnvVarRow(row: Binding(get: { envRows.first { $0.id == row.id } ?? row },
+                                               set: { v in if let i = envRows.firstIndex(where: { $0.id == row.id }) { envRows[i] = v } }),
+                                  hasSaved: repo.env[row.key] == .stored) {
+                            envRows.removeAll { $0.id == row.id }
+                        }
+                        Divider()
+                    }
+                }
+                Button("Add Variable") { envRows.append(EnvRow()) }
+            }
+            labelled("Extra restic flags", "One argument per line, e.g. -o then sftp.args=…") {
+                TextEditor(text: $flagsText).font(.callout.monospaced()).frame(height: 40)
+            }
+            labelled("Setup", "Runs before a backup, before the destination is checked, e.g. a command that mounts it. Shared: if another backup is already using this repository, it isn't run again. Must be safe to run when already mounted. If it fails, the backup couldn’t start.") {
+                TextField("", text: $repo.setupCommand, prompt: Text("anylinuxfs mount /dev/disk5 -o zpool=tank"))
+                    .textFieldStyle(.roundedBorder).font(.callout.monospaced())
+            }
+            labelled("Give setup (seconds)", "How long setup may take before the backup is called off.") {
+                TextField("", text: $setupTimeoutText).textFieldStyle(.roundedBorder).frame(width: 120)
+            }
+            labelled("Teardown", "Runs when the last backup using this repository finishes, whatever the outcome, e.g. an unmount.") {
+                TextField("", text: $repo.teardownCommand, prompt: Text("anylinuxfs unmount"))
+                    .textFieldStyle(.roundedBorder).font(.callout.monospaced())
+            }
+        }
+        .multilineTextAlignment(.leading)
+    }
+
+    private func chooseFolder() {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true
+        p.canChooseFiles = false
+        p.canCreateDirectories = true
+        guard p.runModal() == .OK, let u = p.url else { return }
+        location.path = u.path
+    }
+
+    private func test() {
+        step = nil
+        let key = inputsKey
+        light.begin(key)
+        let r = assemble(), s = stored()
+        Task {
+            switch await app.testRepository(r, s, step: { step = $0.label + "…" }) {
+            case .existing(let n):
+                connectedText = "Existing repository · \(n) snapshot" + (n == 1 ? "" : "s")
+                light.finish(key, error: nil)
+            case .empty: light.finishEmpty(key)
+            case .failed(let m): light.finish(key, error: m)
+            }
+            step = nil
+        }
+    }
+
+    /// Only ever on an explicit click, after Test Connection found nothing there.
+    private func initialize() {
+        initializing = true
+        let key = inputsKey
+        let r = assemble(), s = stored()
+        Task {
+            light.begin(key)
+            do {
+                try await app.initRepo(r, s)
+                connectedText = "Repository initialized · 0 snapshots"
+                light.finish(key, error: nil)
+            } catch { light.finish(key, error: error.localizedDescription) }
+            initializing = false
+        }
     }
 }
 
@@ -532,6 +761,126 @@ struct RetentionEditor: View {
         if !r.isEmpty {
             Text("Older snapshots are deleted and space is reclaimed after each backup, for this plan's snapshots only.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// One extra environment variable on a single line: name | source | value or item | remove.
+struct EnvVarRow: View {
+    @Binding var row: EnvRow
+    var hasSaved = false
+    let onRemove: () -> Void
+    @State private var items: [(service: String, account: String)] = []
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TextField("", text: $row.key, prompt: Text("NAME"))
+                .textFieldStyle(.roundedBorder).font(.callout.monospaced()).multilineTextAlignment(.leading).frame(width: 170)
+            Picker("", selection: $row.kind) {
+                ForEach(EnvRow.Kind.allCases.filter { $0 != .none }) { Text($0.rawValue).tag($0) }
+            }
+            .labelsHidden().frame(width: 110)
+            Group {
+                switch row.kind {
+                case .stored:
+                    SecureField("", text: $row.value, prompt: Text(hasSaved ? "saved — type to replace" : "value"))
+                case .command:
+                    TextField("", text: $row.value, prompt: Text("command that prints it")).font(.callout.monospaced())
+                case .file:
+                    TextField("", text: $row.value, prompt: Text("/path/to/file"))
+                case .keychain:
+                    Menu(row.service.isEmpty ? "Choose an Item…" : KeychainLabel.label(service: row.service, account: row.account, among: items)) {
+                        if items.isEmpty { Text("No passwords found in your Keychain") }
+                        ForEach(Array(items.prefix(300).enumerated()), id: \.offset) { _, it in
+                            Button(KeychainLabel.label(service: it.service, account: it.account, among: items)) {
+                                row.service = it.service; row.account = it.account
+                            }
+                        }
+                    }
+                    .onAppear { if items.isEmpty { items = Keychain.existingItems() } }
+                case .none:
+                    EmptyView()
+                }
+            }
+            .textFieldStyle(.roundedBorder)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity)
+            Button(role: .destructive, action: onRemove) { Image(systemName: "minus.circle.fill") }
+                .buttonStyle(.borderless).foregroundStyle(.red).help("Remove \(row.key.isEmpty ? "this variable" : row.key)")
+                .accessibilityLabel("Remove variable")
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+/// The sheet both editors share (DECISIONS 27): the form, a collapsible Options section, and a footer with the test
+/// (button, light, word, reason), Cancel and Save. Save is enabled when the fields are valid; without a passing test it
+/// asks "Save without a passing test?", so a destination that is offline right now can still be saved on purpose.
+struct EditorSheet<Fields: View, Options: View, Extra: View>: View {
+    let light: ConnectionLight
+    var step: String?
+    var connectedText = "Connected"
+    var testTitle = "Test"
+    var optionsCaption: String?
+    @Binding var optionsOpen: Bool
+    var saveTitle = "Save"
+    var canTest = true
+    var canSave = true
+    var busy = false
+    var width: CGFloat = 600
+    var height: CGFloat = 620
+    let test: () -> Void
+    /// Returns true to close the sheet.
+    let save: () -> Bool
+    @ViewBuilder let fields: () -> Fields
+    @ViewBuilder let options: () -> Options
+    @ViewBuilder let extraButtons: () -> Extra
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmSave = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                Form {
+                    fields()
+                    if let caption = optionsCaption {
+                        Section {
+                            DisclosureGroup("Options", isExpanded: $optionsOpen) { options().padding(.top, 6) }
+                        } footer: {
+                            Text(caption)
+                        }
+                        .id("options")
+                    }
+                }
+                .formStyle(.grouped)
+                .onAppear {
+                    if DemoLaunch.openOptions {
+                        optionsOpen = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { proxy.scrollTo("options", anchor: .top) }
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                Button(testTitle, action: test).disabled(busy || !canTest)
+                ConnectionLED(state: light.state, step: step, connectedText: connectedText)
+                extraButtons()
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(saveTitle) {
+                    if light.saveNeedsConfirmation { confirmSave = true } else if save() { dismiss() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSave || busy)
+            }
+            .padding()
+        }
+        .frame(width: width, height: height)
+        .confirmationDialog("Save without a passing test?", isPresented: $confirmSave) {
+            Button("Save Anyway") { if save() { dismiss() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(light.state == .untested ? "It hasn’t been tested since the last change." : "The last test didn’t pass. You can still save, for example when the destination is offline right now.")
         }
     }
 }

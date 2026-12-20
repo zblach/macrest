@@ -27,9 +27,11 @@ final class AppState: ObservableObject {
     @Published private(set) var queue: [OpSpec] = []
     @Published var syncErrors: [String] = []
     @Published var alert: String?
-    /// Last snapshot list per repository (keyed by `Repo.key`): fetched on launch, after a backup
-    /// finishes, on wake and on demand. Plans pointing at the same repository share an entry.
+    /// Snapshot lists fetched this session (keyed by `Repo.key`), only when the user opens something that needs them
+    /// (the Snapshots tab, restore). Never at launch, wake or save: that would read secrets (DECISIONS 26).
     @Published private(set) var snapshotCache: [String: [Snapshot]] = [:]
+    /// The latest recorded observation per plan (from history): what health and counts are computed from.
+    @Published private(set) var observations: [String: SnapshotObservation] = [:]
     @Published private(set) var snapshotErrors: [String: String] = [:]
     /// Moves only when a plan's deadline passes (one-shot timer) or the Mac wakes; it is not a poll.
     @Published private(set) var now = Date()
@@ -58,19 +60,19 @@ final class AppState: ObservableObject {
         syncAgents()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.now = Date(); self?.refreshAll() }
+            Task { @MainActor in self?.now = Date(); self?.scheduleExpiry() }
         }
-        refreshAll()
+        scheduleExpiry()
     }
 
     func reloadHistory() {
         history = History.load()
+        observations = History.latestObservations()
+        scheduleExpiry()
         guard let f = history.first(where: { $0.status != .running }), f.id != lastFinishedID else { return }
         let first = lastFinishedID == nil
         lastFinishedID = f.id
-        if !first, f.kind == .backup, let p = config.plans.first(where: { $0.id == f.planID }) {
-            Task { await refresh(p) }
-        }
+        _ = first  // a finished backup recorded its own observation; nothing to fetch
     }
 
     func reloadLive() {
@@ -90,6 +92,11 @@ final class AppState: ObservableObject {
 
     /// Installs/updates one LaunchAgent per plan. launchd owns the clock.
     func syncAgents() {
+        // An unreadable config is not "no plans": syncing would remove every agent.
+        if config.loadFailed {
+            syncErrors = ["config.json could not be read and was moved to config.json.bak. Schedules are untouched, and changes are not saved until it is fixed."]
+            return
+        }
         // A custom data home means demo/test data: never touch the real launchd agents.
         if demoHome != nil {
             syncErrors = ["Demo data (MACREST_HOME is set): schedules are inactive and launchd is untouched."]
@@ -128,7 +135,30 @@ final class AppState: ObservableObject {
         guard let url = Restic.locate(override: config.resticPath) else {
             throw ResticError(message: "restic not found. Run `brew install restic` or set its path in Settings.")
         }
-        return Restic(binary: url)
+        // Through macrest-run, which resolves secrets: the app never reads one (DECISIONS 24). Without a bundled runner
+        // (a bare `swift run`), fall back to resolving here.
+        let runner = URL(fileURLWithPath: runnerPath)
+        return Restic(binary: url, broker: FileManager.default.isExecutableFile(atPath: runner.path) ? runner : nil)
+    }
+
+    /// Writes or deletes one of macrest's own Keychain slots through macrest-run, so the runner is the item's trusted
+    /// app. The value goes over stdin.
+    private func keychainSlot(_ verb: String, _ account: String, value: String? = nil) throws {
+        let runner = URL(fileURLWithPath: runnerPath)
+        guard FileManager.default.isExecutableFile(atPath: runner.path) else {  // bare `swift run`: no runner bundled
+            if let v = value { try Keychain.saveValue(v, account: account) } else { Keychain.deleteValue(account: account) }
+            return
+        }
+        let p = Process()
+        p.executableURL = runner
+        p.arguments = ["secret", verb, account]
+        let input = Pipe()
+        p.standardInput = input
+        try p.run()
+        if let v = value { input.fileHandleForWriting.write(Data(v.utf8)) }
+        try? input.fileHandleForWriting.close()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw ResticError(message: "Could not update the Keychain (\(account))") }
     }
 
     var resticMissing: Bool { Restic.locate(override: config.resticPath) == nil }
@@ -143,10 +173,23 @@ final class AppState: ObservableObject {
 
     // MARK: health
 
-    /// What the repository says about this plan, if we have read it.
+    /// How fresh this plan's newest snapshot is, from the execution log alone (observations and successful runs),
+    /// plus anything listed live this session. nil when nothing is known yet.
     func freshness(of plan: Plan) -> Freshness? {
-        guard plan.enabled, !plan.restoreOnly, let snaps = snapshotCache[plan.repo.key] else { return nil }
-        return FreshnessCheck.evaluate(plan, snapshots: snaps, now: now, hosts: identity.all)
+        guard plan.enabled, !plan.restoreOnly else { return nil }
+        var newest = FreshnessCheck.newestKnown(plan, observation: observations[plan.id], history: history)
+        if let snaps = snapshotCache[plan.repo.key], let live = FreshnessCheck.latest(for: plan, in: snaps, hosts: identity.all)?.time {
+            newest = max(newest ?? live, live)
+        }
+        guard newest != nil else { return nil }
+        return FreshnessCheck.evaluate(plan, newest: newest, now: now)
+    }
+
+    /// "17 snapshots · as of today 03:30": the latest recorded count for a plan.
+    func snapshotSummary(_ plan: Plan) -> String? {
+        guard let o = observations[plan.id] else { return nil }
+        let when = o.at.formatted(date: Calendar.current.isDateInToday(o.at) ? .omitted : .abbreviated, time: .shortened)
+        return "\(o.count) snapshot\(o.count == 1 ? "" : "s") · as of \(Calendar.current.isDateInToday(o.at) ? "today " : "")\(when)"
     }
 
     /// Live run state first, then the last finished run, cross-checked against the repository.
@@ -204,6 +247,10 @@ final class AppState: ObservableObject {
             let s = try await r.snapshots(repo: repo)
             snapshotCache[key] = s
             snapshotErrors[key] = nil
+            // What we just saw is a fact for the log too, for every plan on this repository.
+            for p in config.plans where p.repo.key == key && !p.restoreOnly {
+                History.observe(FreshnessCheck.observation(p, snapshots: s, hosts: identity.all))
+            }
             notifiedOverdue.formIntersection(Set(overduePlans.map(\.id)))
             scheduleExpiry()
             return s
@@ -213,15 +260,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    func refresh(_ plan: Plan) async { _ = try? await snapshots(plan) }
-
-    /// One read per distinct repository.
-    func refreshAll() {
-        var seen = Set<String>()
-        for p in config.plans where !p.restoreOnly && !p.repo.uri.isEmpty && seen.insert(p.repo.key).inserted {
-            Task { await refresh(p) }
-        }
-    }
 
     /// One-shot timer for the earliest moment a currently-fresh plan becomes overdue.
     private func scheduleExpiry() {
@@ -229,10 +267,7 @@ final class AppState: ObservableObject {
         let current = Date()
         var next: Date?
         for p in config.plans where p.enabled && !p.restoreOnly {
-            guard let snaps = snapshotCache[p.repo.key] else { continue }
-            if case .fresh(_, let d) = FreshnessCheck.evaluate(p, snapshots: snaps, now: current, hosts: identity.all) {
-                next = min(next ?? d, d)
-            }
+            if case .fresh(_, let d)? = freshness(of: p), d > current { next = min(next ?? d, d) }
         }
         guard let when = next else { return }
         expiryTask = Task { [weak self] in
@@ -261,23 +296,75 @@ final class AppState: ObservableObject {
         return await r.probe(repo: repo, stored: stored)
     }
 
-    /// Setup, preflight checks and teardown for an (unsaved) plan from the editor. nil when it would start.
-    func preflight(_ plan: Plan, _ stored: StoredSecrets, step: (Preflight.Step) -> Void) async -> String? {
-        guard let r = try? restic() else { return "restic not found" }
-        var problem: String?
+    /// Test for a plan from the editor: `macrest-run preflight -` on the edited plan (setup, destination, server,
+    /// password, sources readable, teardown), with the runner's own access. nil when it would start.
+    func testPlan(_ plan: Plan, step: @escaping (String) -> Void) async -> String? {
+        let runner = URL(fileURLWithPath: runnerPath)
+        guard FileManager.default.isExecutableFile(atPath: runner.path) else { return "macrest-run is not bundled with this build" }
+        guard let json = try? JSONEncoder().encode(plan) else { return "Could not encode the plan" }
+        let p = Process()
+        p.executableURL = runner
+        p.arguments = ["preflight", "-"]
+        var env = ProcessInfo.processInfo.environment
+        env["MACREST_PLAN_JSON"] = String(decoding: json, as: UTF8.self)
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+        let (exits, exited) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        p.terminationHandler = { exited.yield($0.terminationStatus); exited.finish() }
+        do { try p.run() } catch { return error.localizedDescription }
+        var last = ""
         do {
-            if !plan.setupCommand.trimmingCharacters(in: .whitespaces).isEmpty { step(.setup) }
-            try await Preflight.setup(plan)
-            problem = await Preflight.checks(plan, restic: r, stored: stored, includeSources: false, step: step)
-        } catch {
-            problem = error.localizedDescription
-        }
-        if let note = await Preflight.teardown(plan) { problem = problem.map { $0 + " · " + note } ?? note }
-        return problem
+            for try await line in out.fileHandleForReading.bytes.lines {
+                last = line
+                if line.hasPrefix("Preflight · ") { step(line + "…") }
+            }
+        } catch {}
+        var status: Int32 = -1
+        for await s in exits { status = s }
+        if status == 0 { return nil }
+        for prefix in ["Couldn’t start · ", "Invalid: "] where last.hasPrefix(prefix) { return String(last.dropFirst(prefix.count)) }
+        return last.isEmpty ? "Preflight failed (exit \(status))" : last
     }
 
+    /// What Test Connection found for a repository from the editor (saved or not).
+    enum RepoProbe: Equatable { case existing(snapshots: Int), empty, failed(String) }
+
+    /// Test Connection for a repository: joins its users (so setup runs only if no backup is using it, and teardown
+    /// only if nobody else is), checks destination, server and password, and counts snapshots. Never initializes.
+    func testRepository(_ repo: Repo, _ stored: StoredSecrets, step: (Preflight.Step) -> Void) async -> RepoProbe {
+        guard let r = try? restic() else { return .failed("restic not found") }
+        if repo.hasHooks { step(.setup) }
+        let use: RepoUse
+        do { use = try await RepoUse.acquire(repo, planID: nil) } catch { return .failed(error.localizedDescription) }
+        var result: RepoProbe
+        step(.destination)
+        if let p = await Preconditions.destinationProblem(repo) {
+            result = .failed(p)
+        } else if let t = Endpoint.target(for: repo), let p = await { step(.endpoint); return await Endpoint.problem(t) }() {
+            result = .failed(p)
+        } else {
+            step(.repository)
+            switch await r.probe(repo: repo, stored: stored) {
+            case .notInitialized: result = .empty
+            case .failed(let m): result = .failed(m)
+            case .ok:
+                let n = (try? await r.snapshots(repo: repo, stored: stored).count) ?? 0
+                result = .existing(snapshots: n)
+            }
+        }
+        if let note = await use.release(planID: nil), case .existing = result { result = .failed("Connected, but " + note) }
+        return result
+    }
+
+    /// Creates the repository, with its setup run first (a pool has to be mounted to initialize on it).
     func initRepo(_ repo: Repo, _ stored: StoredSecrets) async throws {
-        try await restic().initRepo(repo: repo, stored: stored)
+        let use = try await RepoUse.acquire(repo, planID: nil)
+        do { try await restic().initRepo(repo: repo, stored: stored) } catch {
+            _ = await use.release(planID: nil)
+            throw error
+        }
+        _ = await use.release(planID: nil)
     }
 
     // MARK: config edits
@@ -297,33 +384,39 @@ final class AppState: ObservableObject {
         return s
     }
 
-    func savePlan(_ plan: Plan, stored: StoredSecrets = StoredSecrets()) {
+    /// Saves a repository (new or edited): typed secrets go to its Keychain slots through macrest-run, slots no
+    /// repository uses any more are dropped, and every plan using it picks up the change. Returns false on error.
+    @discardableResult
+    func saveRepository(_ repo: Repo, stored: StoredSecrets = StoredSecrets()) -> Bool {
         do {
-            if plan.repo.password == .stored, let pw = stored.password, !pw.isEmpty {
-                try Keychain.saveValue(pw, account: plan.repo.key + "/password")
+            if repo.password == .stored, let pw = stored.password, !pw.isEmpty {
+                try keychainSlot("set", repo.key + "/password", value: pw)
             }
-            for (k, src) in plan.repo.env where src == .stored {
-                try Keychain.saveValue(stored.env[k] ?? "", account: plan.repo.key + "/env/" + k)
+            // An empty field keeps what is stored: the editor never reads stored values back.
+            for (k, src) in repo.env where src == .stored {
+                if let v = stored.env[k], !v.isEmpty { try keychainSlot("set", repo.key + "/env/" + k, value: v) }
             }
-        } catch { alert = error.localizedDescription; return }
-
-        let old = config.plans.first(where: { $0.id == plan.id })
-        if let i = config.plans.firstIndex(where: { $0.id == plan.id }) { config.plans[i] = plan } else { config.plans.append(plan) }
-        // Drop Keychain slots nothing uses any more.
+        } catch { alert = error.localizedDescription; return false }
+        let old = config.repository(repo.ref)
+        config.upsert(repo)
         if let old = old {
-            let inUse = config.plans.reduce(into: Set<String>()) { $0.formUnion(storedSlots($1.repo)) }
-            for slot in storedSlots(old.repo).subtracting(inUse) { Keychain.deleteValue(account: slot) }
+            let inUse = config.repositories.reduce(into: Set<String>()) { $0.formUnion(storedSlots($1)) }
+            for slot in storedSlots(old).subtracting(inUse) { try? keychainSlot("delete", slot) }
         }
+        persistConfig()
+        return true
+    }
+
+    func savePlan(_ plan: Plan) {
+        if let i = config.plans.firstIndex(where: { $0.id == plan.id }) { config.plans[i] = plan } else { config.plans.append(plan) }
         persistConfig()
         notifiedOverdue.remove(plan.id)
         syncAgents()
-        Task { await refresh(plan) }
     }
 
+    /// Removes the plan; its repository stays (other plans, browsing, a later plan may use it).
     func deletePlan(_ plan: Plan) {
         config.plans.removeAll { $0.id == plan.id }
-        let inUse = config.plans.reduce(into: Set<String>()) { $0.formUnion(storedSlots($1.repo)) }
-        for slot in storedSlots(plan.repo).subtracting(inUse) { Keychain.deleteValue(account: slot) }
         if !config.plans.contains(where: { $0.repo.key == plan.repo.key }) {
             snapshotCache[plan.repo.key] = nil
             snapshotErrors[plan.repo.key] = nil

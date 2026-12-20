@@ -71,8 +71,10 @@ public enum Hook {
         return t.count > limit ? "…" + String(t.suffix(limit)) : t
     }
 
-    static func env(for plan: Plan) -> [String: String] {
-        ["MACREST_PLAN": plan.id, "MACREST_REPOSITORY": plan.repo.uri]
+    static func env(for repo: Repo, planID: String?) -> [String: String] {
+        var e = ["MACREST_REPOSITORY": repo.uri, "MACREST_REPOSITORY_NAME": repo.displayName]
+        if let p = planID { e["MACREST_PLAN"] = p }
+        return e
     }
 }
 
@@ -185,24 +187,24 @@ public enum Preflight {
     }
 
     /// Runs the plan's setup command, if any. Throws PreflightError, or CancellationError on Stop.
-    public static func setup(_ plan: Plan, job: ResticJob? = nil) async throws {
-        let cmd = plan.setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func setup(_ repo: Repo, planID: String? = nil, job: ResticJob? = nil) async throws {
+        let cmd = repo.setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cmd.isEmpty else { return }
-        switch await Hook.run(cmd, timeout: plan.setupTimeout, env: Hook.env(for: plan), job: job) {
+        switch await Hook.run(cmd, timeout: repo.setupTimeout, env: Hook.env(for: repo, planID: planID), job: job) {
         case .ok: return
         case .cancelled: throw CancellationError()
         case .failed(let code, let out):
             throw PreflightError("Setup failed (exit \(code))" + (out.isEmpty ? "" : ": \(out)"))
         case .timedOut(let out):
-            throw PreflightError("Setup did not finish within \(Int(plan.setupTimeout))s" + (out.isEmpty ? "" : ": \(out)"))
+            throw PreflightError("Setup did not finish within \(Int(repo.setupTimeout))s" + (out.isEmpty ? "" : ": \(out)"))
         }
     }
 
     /// Runs the plan's teardown command, if any, whatever the outcome. Returns a note when it failed.
-    public static func teardown(_ plan: Plan) async -> String? {
-        let cmd = plan.teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func teardown(_ repo: Repo, planID: String? = nil) async -> String? {
+        let cmd = repo.teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cmd.isEmpty else { return nil }
-        switch await Hook.run(cmd, timeout: max(30, plan.setupTimeout), env: Hook.env(for: plan)) {
+        switch await Hook.run(cmd, timeout: max(30, repo.setupTimeout), env: Hook.env(for: repo, planID: planID)) {
         case .ok, .cancelled: return nil
         case .failed(let code, let out): return "teardown failed (exit \(code))" + (out.isEmpty ? "" : ": \(out)")
         case .timedOut: return "teardown timed out"
@@ -253,4 +255,67 @@ public enum Preflight {
     nonisolated static func firstLine(_ s: String) -> String {
         s.split(separator: "\n").first.map(String.init) ?? s
     }
+}
+
+/// Setup and teardown shared by every run that uses one repository (DECISIONS 25). Kernel file locks, not a counter,
+/// so a crashed run can never leave the count wrong:
+/// - `run/repo-<key>.users`: each user holds a shared lock on it for as long as it uses the repository;
+/// - `run/repo-<key>.hook`: an exclusive lock around each decision (and around setup or teardown itself).
+/// The first user (no other shared lock) runs setup; the last one to leave runs teardown.
+@MainActor
+public final class RepoUse {
+    public let repo: Repo
+    private var usersFD: Int32
+    private init(repo: Repo, usersFD: Int32) { self.repo = repo; self.usersFD = usersFD }
+
+    static func path(_ repo: Repo, _ ext: String) -> String { AppPaths.runDir.appendingPathComponent("repo-\(repo.key).\(ext)").path }
+
+    /// Waits (without blocking the main actor) for an exclusive lock on `fd`.
+    private static func lockEx(_ fd: Int32, within seconds: TimeInterval, job: ResticJob?) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if job?.cancelled == true { throw CancellationError() }
+            if Date() > deadline { throw PreflightError("Another run is still setting up or tearing down this repository") }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// Joins the repository's users, running setup first if nobody else is using it. Throws PreflightError (setup
+    /// failed: teardown has already run to clean up) or CancellationError (Stop during setup).
+    public static func acquire(_ repo: Repo, planID: String?, job: ResticJob? = nil) async throws -> RepoUse {
+        let hook = open(path(repo, "hook"), O_CREAT | O_RDWR, 0o600)
+        guard hook >= 0 else { throw PreflightError("Cannot open the repository's lock file") }
+        defer { flock(hook, LOCK_UN); close(hook) }
+        try await lockEx(hook, within: repo.setupTimeout + 60, job: job)
+        let users = open(path(repo, "users"), O_CREAT | O_RDWR, 0o600)
+        guard users >= 0 else { throw PreflightError("Cannot open the repository's lock file") }
+        let alone = flock(users, LOCK_EX | LOCK_NB) == 0
+        if alone {
+            flock(users, LOCK_UN)
+            do { try await Preflight.setup(repo, planID: planID, job: job) } catch {
+                _ = await Preflight.teardown(repo, planID: planID)
+                close(users)
+                throw error
+            }
+        }
+        flock(users, LOCK_SH)  // never waits: exclusive attempts only happen under the hook lock we hold
+        return RepoUse(repo: repo, usersFD: users)
+    }
+
+    /// Leaves; the last user runs teardown. Returns a note when teardown failed.
+    public func release(planID: String?) async -> String? {
+        guard usersFD >= 0 else { return nil }
+        let hook = open(Self.path(repo, "hook"), O_CREAT | O_RDWR, 0o600)
+        defer { if hook >= 0 { flock(hook, LOCK_UN); close(hook) } }
+        if hook >= 0 { try? await Self.lockEx(hook, within: repo.setupTimeout + 60, job: nil) }
+        flock(usersFD, LOCK_UN); close(usersFD); usersFD = -1
+        let probe = open(Self.path(repo, "users"), O_CREAT | O_RDWR, 0o600)
+        guard probe >= 0 else { return nil }
+        defer { close(probe) }
+        guard flock(probe, LOCK_EX | LOCK_NB) == 0 else { return nil }  // someone is still using it
+        flock(probe, LOCK_UN)
+        return await Preflight.teardown(repo, planID: planID)
+    }
+
+    deinit { if usersFD >= 0 { close(usersFD) } }  // the kernel drops the shared lock with the descriptor
 }

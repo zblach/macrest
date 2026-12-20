@@ -19,20 +19,29 @@ PLANS=$(/usr/bin/python3 -c 'import json,sys; print(" ".join(p["id"] for p in js
 shoot() { # appearance target
   local mode=$1 target=$2 env=(--env "MACREST_HOME=$DEMO" --env "MACREST_APPEARANCE=$1")
   case $target in
-    legend) env+=(--env MACREST_LEGEND=1) ;;
-    *)      env+=(--env "MACREST_SELECT=$target") ;;
+    legend)       env+=(--env MACREST_LEGEND=1) ;;
+    edit-*-test)  t=${target#edit-}; env+=(--env "MACREST_EDIT=${t%-test}" --env MACREST_EDIT_TEST=1) ;;  # LED after a test
+    edit-*)       env+=(--env "MACREST_EDIT=${target#edit-}") ;;                                         # LED untested
+    repo-*-test)  t=${target#repo-}; env+=(--env "MACREST_EDIT_REPO=${t%-test}" --env MACREST_EDIT_TEST=1) ;;
+    repo-*-options) t=${target#repo-}; env+=(--env "MACREST_EDIT_REPO=${t%-options}" --env MACREST_OPTIONS=1) ;;
+    repo-*)       env+=(--env "MACREST_EDIT_REPO=${target#repo-}") ;;                                     # new: repo-new
+    *)            env+=(--env "MACREST_SELECT=$target") ;;
   esac
   pkill -x macrest || true
   while pgrep -x macrest >/dev/null; do sleep 0.2; done
   open -n "$APP" "${env[@]}"
   sleep 4   # launch, load history, settle the popover
+  [[ $target == *-test ]] && sleep 6   # let Test Connection finish
   # Window captures only: nothing else on screen (dialogs, banners, other apps) can leak into a shot.
-  # The colour key is a popover, which is its own window.
-  screencapture -x -o -l"$("$WINDOWS" "$([[ $target == legend ]] && echo popover || echo id)" macrest)" "$OUT/$mode-$target.png"
+  # The colour key (a popover) and the editor (a sheet) are their own windows.
+  local which=id; [[ $target == legend || $target == edit-* || $target == repo-* ]] && which=popover
+  screencapture -x -o -l"$("$WINDOWS" "$which" macrest)" "$OUT/$mode-$target.png"
   echo "$OUT/$mode-$target.png"
 }
 
 for mode in light dark; do
-  for t in $PLANS activity legend; do shoot "$mode" "$t"; done
+  for t in $PLANS activity legend edit-demo-pool edit-demo-notes-test edit-demo-pool-test edit-demo-archive repo-new repo-demo-b2 repo-demo-b2-options repo-demo-pool repo-demo-notes-test repo-demo-fresh-test repo-demo-nas-test; do
+    shoot "$mode" "$t"
+  done
 done
 pkill -x macrest || true

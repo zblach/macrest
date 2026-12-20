@@ -156,8 +156,16 @@ check(Schedule(kind: .daily).expectedWindowHours == 26 && Schedule(kind: .interv
 check(Plan(id: "a").matchTags == ["plan:a"] && Plan(id: "a", extraTags: ["laptop"]).matchTags == ["laptop"], "match tags: own tag, or adopted tags")
 
 check(SecretResolver.shellQuote("a'b") == "'a'\\''b'", "shell quoting")
-check(SecretResolver.keychainCommand(service: "restic-b2-pass", account: "restic")
-      == "/usr/bin/security find-generic-password -s 'restic-b2-pass' -a 'restic' -w", "keychain command")
+// Scoped Keychain access (DECISIONS 24): no code path shells out to `security`, and listing never asks for secrets.
+let sourceDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+let swiftFiles = (FileManager.default.enumerator(atPath: sourceDir.path)?.allObjects as? [String] ?? []).filter { $0.hasSuffix(".swift") && !$0.hasPrefix("selfcheck") }
+let securityUses = swiftFiles.filter { (try? String(contentsOfFile: sourceDir.path + "/" + $0, encoding: .utf8))?.contains("/usr/bin/" + "security") == true }
+check(!swiftFiles.isEmpty && securityUses.isEmpty, "no code runs /usr/bin/security (\(securityUses))")
+let storeSrc = (try? String(contentsOfFile: sourceDir.path + "/MacrestCore/Store.swift", encoding: .utf8)) ?? ""
+if let r = storeSrc.range(of: "func existingItems"), let e = storeSrc[r.upperBound...].range(of: "\n    }\n") {
+    let body = storeSrc[r.upperBound..<e.lowerBound]
+    check(body.contains("kSecReturnAttributes") && !body.contains("kSecReturnData"), "listing Keychain items asks for names only, never secrets")
+} else { check(false, "existingItems found") }
 check((try? Shell.capture("printf 'secret\\n\\n'")) == "secret", "capture trims trailing newlines")
 check((try? Shell.capture("exit 3")) == nil, "failing command throws")
 check((try? Shell.capture("sleep 5", timeout: 0.5)) == nil, "slow command times out")
@@ -166,16 +174,69 @@ let secretFile = home + "/pw.txt"
 try? "filepw\n".write(toFile: secretFile, atomically: true, encoding: .utf8)
 let base = ["RESTIC_PASSWORD": "leak", "RESTIC_REPOSITORY": "leak", "HOME": "/h", "PATH": "/usr/bin"]
 if let e = try? ResticEnv.make(repo: Repo(uri: "/r", password: .command("echo pw")), base: base) {
-    check(e["RESTIC_PASSWORD_COMMAND"] == "echo pw" && e["RESTIC_PASSWORD"] == nil, "command password via restic, inherited RESTIC_PASSWORD scrubbed")
+    check(e["RESTIC_PASSWORD"] == "pw" && e["RESTIC_PASSWORD_COMMAND"] == nil, "command password resolved once into env, inherited RESTIC_PASSWORD replaced")
     check(e["RESTIC_REPOSITORY"] == "/r" && e["HOME"] == "/h", "repository set, base env kept")
     check(e["PATH"]?.hasPrefix("/opt/homebrew/bin:") == true, "PATH extended")
 } else { check(false, "command password env") }
 if let e = try? ResticEnv.make(repo: Repo(uri: "/r", password: .file(secretFile)), base: [:]) {
     check(e["RESTIC_PASSWORD_FILE"] == secretFile && e["RESTIC_PASSWORD"] == nil, "file password via restic")
 } else { check(false, "file password env") }
-if let e = try? ResticEnv.make(repo: Repo(uri: "/r", password: .keychain(service: "s", account: "a")), base: [:]) {
-    check(e["RESTIC_PASSWORD_COMMAND"]?.contains("find-generic-password") == true && e["RESTIC_PASSWORD"] == nil, "keychain password via security, not env")
-} else { check(false, "keychain password env") }
+// MARK: health from the execution log (DECISIONS 26)
+let logPlan = Plan(id: "lp", repo: Repo(id: "lr", uri: "/lr"), paths: ["/x"], schedule: Schedule(kind: .daily))
+let t10 = ResticDate.parse("2026-12-18T10:00:00Z")!
+var okRun = OperationRecord(kind: .backup, planID: "lp", repoID: "", title: "lp"); okRun.status = .success; okRun.end = t10.addingTimeInterval(7200)
+let seen = SnapshotObservation(planID: "lp", repoKey: "", at: t10, count: 5, newest: t10)
+check(FreshnessCheck.newestKnown(logPlan, observation: seen, history: []) == t10, "newest snapshot from the latest observation")
+check(FreshnessCheck.newestKnown(logPlan, observation: seen, history: [okRun]) == t10.addingTimeInterval(7200), "a later successful run counts as a newer snapshot")
+check(FreshnessCheck.newestKnown(logPlan, observation: nil, history: []) == nil, "nothing recorded: unknown, not overdue")
+check(FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(27 * 3600)) != .missing
+      && !FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(27 * 3600)).isOK, "an old recorded snapshot is overdue")
+
+// MARK: plan editor logic
+check(RepoLocation.Backend.b2.credentials.filter(\.required).map(\.key) == ["B2_ACCOUNT_ID", "B2_ACCOUNT_KEY"], "B2 needs account id and key")
+check(RepoLocation.Backend.s3.credentials.filter(\.required).map(\.key) == ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+      && RepoLocation.Backend.s3.credentials.contains { $0.key == "AWS_DEFAULT_REGION" && !$0.required }, "S3 needs keys; region optional")
+check(RepoLocation.Backend.rest.credentials.allSatisfy { !$0.required }, "REST credentials are optional")
+check([RepoLocation.Backend.local, .sftp, .rclone, .other].allSatisfy { $0.credentials.isEmpty }, "local, SFTP, rclone: no credentials")
+let schedPlan = Plan(id: "sched", repo: Repo(id: "r-s", uri: "/r-s"), paths: ["/x"],
+                     schedule: Schedule(kind: .daily, hour: 3, minute: 30, weekdays: [1, 3, 5]))
+var schedCfg = Config(); schedCfg.plans = [schedPlan]
+let schedBack = try? JSONDecoder().decode(Config.self, from: try! JSONEncoder().encode(schedCfg))
+check(schedBack?.plans.first?.schedule == schedPlan.schedule && schedBack?.plans.first?.paths == ["/x"],
+      "plan round-trips with its schedule and sources")
+
+for u in ["/Volumes/DEMO/restic", "sftp:zak@nas.lan:/tank/restic", "sftp:nas:/tank", "rest:https://u:p@h.example:8000/r",
+          "s3:s3.amazonaws.com/bucket/sub/dir", "b2:bucket:path/x", "rclone:remote:path", "azure:c:/p"] {
+    check(RepoLocation(uri: u).uri == u, "location round-trips through the editor fields: \(u)")
+}
+let sl = RepoLocation(uri: "sftp:zak@nas.lan:/tank/restic")
+check(sl.backend == .sftp && sl.user == "zak" && sl.host == "nas.lan" && sl.path == "/tank/restic", "sftp fields")
+check(RepoLocation(uri: "s3:http://minio.lan:9000/b/p").host == "http://minio.lan:9000"
+      && RepoLocation(uri: "s3:http://minio.lan:9000/b/p").uri == "s3:http://minio.lan:9000/b/p", "s3 endpoint keeps its scheme")
+
+let kcItems: [(service: String, account: String)] = [("restic-b2", "zak"), ("nas", "zak"), ("nas", "backup")]
+check(KeychainLabel.label(service: "restic-b2", account: "zak", among: kcItems) == "restic-b2", "unique service: account hidden")
+check(KeychainLabel.label(service: "nas", account: "backup", among: kcItems) == "nas · backup", "shared service: account shown")
+var led = ConnectionLight()
+check(led.state == .untested, "light starts untested")
+led.begin(1); check(led.state == .testing, "test in progress")
+led.finish(1, error: nil); check(led.state == .connected, "success turns green")
+led.inputsChanged(1); check(led.state == .connected, "same inputs keep the result")
+led.inputsChanged(2); check(led.state == .untested, "changed inputs: untested again")
+led.begin(2); led.inputsChanged(3); led.finish(2, error: nil)
+check(led.state == .untested, "a result for inputs edited mid-test is dropped")
+led.begin(3); led.finish(3, error: "wrong password"); check(led.state == .failed("wrong password"), "failure turns red with the reason")
+// The editors' shared save rule: valid fields can be saved, but only a green light saves without asking.
+var rule = ConnectionLight()
+check(rule.saveNeedsConfirmation, "untested: Save asks first")
+rule.begin(7); rule.finish(7, error: nil); check(!rule.saveNeedsConfirmation, "passing test: Save without asking")
+rule.inputsChanged(8); check(rule.saveNeedsConfirmation, "edit after a pass: asks again")
+rule.begin(8); rule.finishEmpty(8); check(rule.saveNeedsConfirmation, "no repository there yet: asks")
+rule.begin(9); rule.finish(9, error: "offline"); check(rule.saveNeedsConfirmation, "failed test: asks (offline destinations can still be saved)")
+
+// A Keychain source is read by macrest-run itself (once per run); a missing item fails here, before restic.
+check((try? ResticEnv.make(repo: Repo(uri: "/r", password: .keychain(service: "macrest-selfcheck-absent", account: "a")), base: [:])) == nil,
+      "missing Keychain item fails while resolving, not inside restic")
 if let e = try? ResticEnv.make(repo: Repo(uri: "/r", password: .stored, env: ["A": .stored, "B": .command("echo bee"), "C": .file(secretFile)]),
                                base: [:], stored: StoredSecrets(password: "typed", env: ["A": "ay"])) {
     check(e["RESTIC_PASSWORD"] == "typed" && e["A"] == "ay" && e["B"] == "bee" && e["C"] == "filepw", "stored overrides + env sources resolve")
@@ -234,12 +295,33 @@ check(HaltPolicy.transition(priorFailures: 2, status: .couldntStart) == .halted,
 check(OperationRecord.Status(rawValue: "couldnt_start") == .couldntStart, "couldn't start is stored as couldnt_start")
 
 // MARK: preflight (DECISIONS 23)
-let hooked = Plan(id: "h", paths: ["/x"], setupCommand: "mount-it", setupTimeout: 45, teardownCommand: "unmount-it")
-let hookedJSON = try! JSONEncoder().encode(hooked)
-check((try? JSONDecoder().decode(Plan.self, from: hookedJSON)) == hooked, "setup, timeout and teardown survive save and load")
-let oldPlan = try? JSONDecoder().decode(Plan.self, from: Data(#"{"id":"old"}"#.utf8))
-check(oldPlan?.setupCommand == "" && oldPlan?.setupTimeout == Plan.defaultSetupTimeout && oldPlan?.teardownCommand == "",
-      "plans saved before hooks load with none")
+let hookedRepo = Repo(id: "r1", name: "Pool", uri: "/Volumes/P/restic", setupCommand: "mount-it", setupTimeout: 45, teardownCommand: "unmount-it")
+check((try? JSONDecoder().decode(Repo.self, from: try! JSONEncoder().encode(hookedRepo))) == hookedRepo,
+      "repository with hooks survives save and load")
+var refCfg = Config()
+refCfg.plans = [Plan(id: "a", repo: hookedRepo, paths: ["/x"]), Plan(id: "b", repo: hookedRepo, paths: ["/y"])]
+let refJSON = try! JSONEncoder().encode(refCfg)
+let refBack = try? JSONDecoder().decode(Config.self, from: refJSON)
+check(refBack?.repositories.count == 1 && refBack?.plans.allSatisfy { $0.repositoryID == "r1" && $0.repo == hookedRepo } == true,
+      "plans reference one shared repository and are linked to it on load")
+check(!String(decoding: refJSON, as: UTF8.self).contains("mount-it\",\"paths"), "plans don't embed the repository")
+// A config from before repositories were objects (7f852cf): two plans share a location, one carries hooks.
+let legacyJSON = #"""
+{"plans":[{"id":"zfs-a","repo":{"uri":"/Volumes/tank/restic","password":{"file":{"_0":"/pw"}}},"paths":["/a"],
+           "setupCommand":"anylinuxfs mount tank","setupTimeout":200,"teardownCommand":"anylinuxfs unmount"},
+          {"id":"zfs-b","repo":{"uri":"/Volumes/tank/restic/","password":{"file":{"_0":"/pw"}}},"paths":["/b"]},
+          {"id":"cloud","repo":{"uri":"b2:bucket:x"},"paths":["/c"],"enabled":false}],
+ "resticPath":"/opt/homebrew/bin/restic"}
+"""#
+let legacy = try? JSONDecoder().decode(Config.self, from: Data(legacyJSON.utf8))
+check(legacy?.plans.map(\.id) == ["zfs-a", "zfs-b", "cloud"] && legacy?.resticPath == "/opt/homebrew/bin/restic", "old config keeps every plan")
+check(legacy?.repositories.count == 2, "old config: one repository per location (\(legacy?.repositories.map(\.uri) ?? []))")
+let tank = legacy?.plans.first { $0.id == "zfs-b" }?.repo
+check(tank?.setupCommand == "anylinuxfs mount tank" && tank?.setupTimeout == 200 && tank?.teardownCommand == "anylinuxfs unmount",
+      "old config: hooks move to the shared repository, so both plans get them")
+check(legacy?.plans.first { $0.id == "cloud" }?.enabled == false && legacy?.plans.first { $0.id == "zfs-a" }?.paths == ["/a"],
+      "old config: plan settings kept")
+
 check(Endpoint.of("sftp:user@nas.example:/tank/restic") == .init(host: "nas.example", port: 22), "sftp short form")
 check(Endpoint.of("sftp:nas:/tank") == .init(host: "nas", port: 22), "sftp without user")
 check(Endpoint.of("sftp://user@nas.example:2222//tank") == .init(host: "nas.example", port: 2222), "sftp URL with port")
@@ -304,10 +386,15 @@ func endToEnd() async {
     #!/bin/bash
     case "$1" in
       backup)
+        case "$*" in *plan:share*) echo "backup" >> "$MACREST_HOME/share-marks.txt" ;; esac
+        case "$*" in *plan:shareslow*) sleep 1 ;; esac
         env > "$MACREST_HOME/restic-env.txt"
         echo "$@" > "$MACREST_HOME/restic-args.txt"
         echo '{"message_type":"status","percent_done":0.5,"total_files":2,"files_done":1,"total_bytes":100,"bytes_done":50}'
         echo '{"message_type":"summary","files_new":2,"files_changed":0,"data_added":100,"snapshot_id":"deadbeef"}'
+        exit 0 ;;
+      snapshots)
+        echo '[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s1","short_id":"s1"},{"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s2","short_id":"s2"},{"time":"2026-12-19T11:00:00Z","tree":"t","paths":["/a"],"hostname":"elsewhere","tags":["plan:e2e"],"id":"s3","short_id":"s3"}]'
         exit 0 ;;
       *) exit 0 ;;
     esac
@@ -321,28 +408,67 @@ func endToEnd() async {
     cfg.plans = [Plan(id: "e2e", repo: dest, paths: [home], extraTags: ["laptop"]), Plan(id: "orphan", paths: [home])]
     ConfigStore.save(cfg)
 
+    setenv("MACREST_TEST_HOST", HostIdentity.current().name, 1)
     var sawStart = false, sawProgress = false
     let rec = await BackupRunner(planID: "e2e").run(onStart: { _ in sawStart = true }, onProgress: { _ in sawProgress = true })
     check(rec?.status == .success, "runner succeeds with fake restic (got \(String(describing: rec?.status)): \(rec?.message ?? ""))")
     check(sawStart, "onStart fired")
     check(rec?.message.contains("added") == true, "summary recorded")
     check(History.load().first { $0.id == rec?.id }?.status == .success, "finish record in history")
+    let obs = History.latestObservations()["e2e"]
+    check(obs?.count == 2 && obs?.newest == ResticDate.parse("2026-12-19T10:00:00Z"),
+          "a backup records what the repository shows for the plan: this install's matching snapshots (\(String(describing: obs)))")
     check(rec.map { History.log(for: $0.id)?.contains("macrest backup") == true } == true, "run log recorded for the backup")
     let seen = (try? String(contentsOfFile: home + "/restic-env.txt", encoding: .utf8)) ?? ""
-    check(seen.contains("RESTIC_PASSWORD_COMMAND=echo hunter2") && !seen.contains("RESTIC_PASSWORD="), "runner hands restic the password command, not the password")
+    check(seen.contains("RESTIC_PASSWORD=hunter2") && !seen.contains("RESTIC_PASSWORD_COMMAND"), "runner resolves the password itself and hands restic the value in its environment")
     check(seen.contains("B2_ACCOUNT_ID=kid"), "runner resolves env sources for restic")
     let argv = (try? String(contentsOfFile: home + "/restic-args.txt", encoding: .utf8)) ?? ""
     check(argv.contains("plan:e2e") && argv.contains("laptop"), "extra tags are passed to restic backup")
     check(argv.contains("--host \(HostIdentity.current().name)"), "backup pins --host to the install identity")
     check(argv.contains("--exclude-caches") && !argv.contains("--one-file-system"), "exclude-caches on, one-file-system off by default")
 
+    // One run reads each secret once, however many times it calls restic (cat config, backup, forget).
+    let counter = home + "/secret-reads.txt"
+    var once = cfg
+    once.plans = [Plan(id: "once", repo: Repo(id: "once-repo", uri: home + "/repo", password: .command("echo pw >> \(counter); echo hunter2"),
+                                         env: ["B2_ACCOUNT_KEY": .command("echo env >> \(counter); echo k")]),
+                       paths: [home])]
+    ConfigStore.save(once)
+    let onceRun = await BackupRunner(planID: "once").run()
+    let reads = ((try? String(contentsOfFile: counter, encoding: .utf8)) ?? "").split(separator: "\n").sorted()
+    check(onceRun?.status == .success && reads == ["env", "pw"], "each secret is read exactly once per run (\(reads), \(onceRun?.message ?? ""))")
+    try? FileManager.default.removeItem(atPath: counter)
+    var pfLines: [String] = []
+    _ = await BackupRunner.preflight(planID: "once") { pfLines.append($0) }
+    let pfReads = ((try? String(contentsOfFile: counter, encoding: .utf8)) ?? "").split(separator: "\n").sorted()
+    check(pfReads == ["env", "pw"], "preflight subcommand reads each secret once (\(pfReads))")
+    // The app's path: macrest-run resolves the secrets; the request carries the repo, never a resolved value.
+    let req = try! ResticBroker.request(repo: once.plans[0].repo, stored: StoredSecrets(password: nil, env: [:]),
+                                        base: ["PATH": "/usr/bin:/bin", "RESTIC_PASSWORD": "leak"])
+    check(req["RESTIC_PASSWORD"] == nil && req["MACREST_REPO_JSON"] != nil, "broker request carries the repo, no password")
+    let prepared = try? ResticBroker.prepare(args: ["snapshots", "--json"], environment: req)
+    check(prepared?.binary == fake && prepared?.argv == [fake, "snapshots", "--json"], "broker execs the requested restic with the app's args")
+    check(prepared?.env["RESTIC_PASSWORD"] == "hunter2" && prepared?.env["B2_ACCOUNT_KEY"] == "k"
+          && prepared?.env.keys.contains { $0.hasPrefix("MACREST_REPO") || $0 == "MACREST_STORED_JSON" } == false,
+          "broker resolves secrets in the runner and drops the request keys")
+    let typed = try! ResticBroker.request(repo: Repo(uri: "/r", password: .stored), stored: StoredSecrets(password: "typed"), base: [:])
+    check((try? ResticBroker.prepare(args: [], environment: typed))?.env["RESTIC_PASSWORD"] == "typed", "values typed in the editor reach restic via the broker")
+    check((try? ResticBroker.prepare(args: ["-o", "sftp.command=x"], environment: req)) == nil
+          && (try? ResticBroker.prepare(args: ["--password-command=cat"], environment: req)) == nil,
+          "broker refuses option, repository and password arguments")
+    let unsavedSlot = try! ResticBroker.request(repo: Repo(uri: home + "/elsewhere", password: .stored), stored: nil, base: [:])
+    check((try? ResticBroker.prepare(args: ["cat", "config"], environment: unsavedSlot)) == nil,
+          "broker never reads a stored slot for a repository that isn't saved")
+    ConfigStore.save(cfg)
+
     // Setup and teardown around a run; restic only starts once setup succeeded.
     let marks = home + "/hook-marks.txt"
     var hooks = cfg
-    hooks.plans = [Plan(id: "hooked", repo: dest, paths: [home],
-                        setupCommand: "echo setup:$MACREST_PLAN >> \(marks)", teardownCommand: "echo teardown >> \(marks)"),
-                   Plan(id: "nosetup", repo: dest, paths: [home],
-                        setupCommand: "echo pool missing >&2; exit 1", teardownCommand: "echo teardown-after-fail >> \(marks)")]
+    var hookedDest = dest; hookedDest.id = "hooked-repo"
+    hookedDest.setupCommand = "echo setup:$MACREST_PLAN >> \(marks)"; hookedDest.teardownCommand = "echo teardown >> \(marks)"
+    var failingDest = dest; failingDest.id = "failing-repo"
+    failingDest.setupCommand = "echo pool missing >&2; exit 1"; failingDest.teardownCommand = "echo teardown-after-fail >> \(marks)"
+    hooks.plans = [Plan(id: "hooked", repo: hookedDest, paths: [home]), Plan(id: "nosetup", repo: failingDest, paths: [home])]
     ConfigStore.save(hooks)
     let okHooked = await BackupRunner(planID: "hooked").run()
     let marked = (try? String(contentsOfFile: marks, encoding: .utf8)) ?? ""
@@ -356,7 +482,8 @@ func endToEnd() async {
     // Stop while setup runs (a slow microVM boot): cancelled, promptly, and teardown still runs.
     let stopMark = home + "/stop-mark.txt"
     var slow = hooks
-    slow.plans = [Plan(id: "slow", repo: dest, paths: [home], setupCommand: "sleep 30", teardownCommand: "touch \(stopMark)")]
+    var slowDest = dest; slowDest.id = "slow-repo"; slowDest.setupCommand = "sleep 30"; slowDest.teardownCommand = "touch \(stopMark)"
+    slow.plans = [Plan(id: "slow", repo: slowDest, paths: [home])]
     ConfigStore.save(slow)
     let slowRunner = BackupRunner(planID: "slow")
     Task { @MainActor in
@@ -376,6 +503,35 @@ func endToEnd() async {
     let pfBad = await BackupRunner.preflight(planID: "nosetup") { pfOut.append($0) }
     check(pfBad == 1 && pfOut.last?.hasPrefix("Couldn’t start · Setup failed") == true, "preflight subcommand reports couldn't start (\(pfOut))")
     check(HaltPolicy.consecutiveFailures(planID: "nosetup", in: History.load()) == 1, "preflight subcommand records nothing")
+    // The editor's test: preflight on an edited (unsaved) plan, linked to its saved repository.
+    var editedPlan = hooks.plans[0]; editedPlan.id = ""; editedPlan.repo = Repo()
+    pfOut = []
+    let pfEdited = await BackupRunner.preflight(planID: "", edited: editedPlan) { pfOut.append($0) }
+    check(pfEdited == 0 && pfOut.last == "Ready", "preflight runs on an unsaved plan from the editor (\(pfOut))")
+
+    // Two plans share one repository with hooks: one setup before both, one teardown after both (DECISIONS 25).
+    let shareMarks = home + "/share-marks.txt"
+    var shared = dest; shared.id = "shared-repo"
+    shared.setupCommand = "echo setup >> \(shareMarks)"; shared.teardownCommand = "echo teardown >> \(shareMarks)"
+    var share = cfg
+    share.plans = [Plan(id: "shareslow", repo: shared, paths: [home]), Plan(id: "sharefast", repo: shared, paths: [home])]
+    ConfigStore.save(share)
+    async let slowRun = BackupRunner(planID: "shareslow").run()
+    try? await Task.sleep(nanoseconds: 300_000_000)
+    let fastRun = await BackupRunner(planID: "sharefast").run()
+    let slowDone = await slowRun
+    let shareLog = ((try? String(contentsOfFile: shareMarks, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    check(slowDone?.status == .success && fastRun?.status == .success && shareLog == ["setup", "backup", "backup", "teardown"],
+          "shared repository: setup once, teardown once after both runs (\(shareLog))")
+    // Someone else still holds the repository: leaving doesn't tear it down.
+    try? FileManager.default.removeItem(atPath: shareMarks)
+    let other = open(RepoUse.path(shared, "users"), O_CREAT | O_RDWR, 0o600)
+    flock(other, LOCK_SH)
+    _ = await BackupRunner(planID: "sharefast").run()
+    let heldLog = ((try? String(contentsOfFile: shareMarks, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    check(heldLog == ["backup"], "no setup or teardown while another user holds the repository (\(heldLog))")
+    close(other)
+    ConfigStore.save(cfg)
 
     var gone = cfg; gone.plans = [Plan(id: "usb", repo: Repo(uri: "/Volumes/macrest-selfcheck-absent/repo", password: .none), paths: [home])]
     ConfigStore.save(gone)
@@ -416,7 +572,7 @@ let demoRuns = History.load(limit: 1000)
 check(demoRuns.count == 127, "demo history seeded (\(demoRuns.count) rows)")
 check(Set(demoRuns.map(\.status)) == [.success, .failed, .couldntStart, .cancelled, .skipped],
       "demo covers success, failure, couldn't start, skipped and cancelled")
-check(ConfigStore.load().plans.contains { !$0.setupCommand.isEmpty }, "demo config includes a plan with a setup command")
+check(ConfigStore.load().plans.contains { $0.repo.hasHooks }, "demo config includes a repository with a setup command")
 check(ConfigStore.load().plans.contains { $0.restoreOnly }, "demo config includes a restore-only plan")
 setenv("MACREST_HOME", home, 1)
 try? FileManager.default.removeItem(atPath: demoHome)

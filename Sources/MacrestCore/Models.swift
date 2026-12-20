@@ -41,7 +41,7 @@ public enum SecretSource: Codable, Equatable, Hashable {
     case none
     /// A value typed into macrest, kept in macrest's own Keychain item.
     case stored
-    /// An existing generic-password Keychain item, read via `/usr/bin/security`.
+    /// An existing generic-password Keychain item, read in-process by macrest-run (DECISIONS 24).
     case keychain(service: String, account: String)
     /// A shell command that prints the secret (e.g. `op read op://…`).
     case command(String)
@@ -59,29 +59,58 @@ public enum SecretSource: Codable, Equatable, Hashable {
     }
 }
 
-/// Where a backup goes. There is no separate repository entity: each plan carries its own destination,
-/// and two plans that point at the same location are recognised by `key`.
+/// Where backups go: a restic repository, a first-class object that plans reference by `id` (DECISIONS 25).
+/// It owns everything about reaching the destination: location, password, backend credentials and the
+/// setup/teardown hooks (a pool that has to be mounted is a property of the destination, not of a plan).
 public struct Repo: Codable, Equatable, Hashable {
+    /// Stable identity that plans point at; survives edits to the location. Empty only for an unsaved repository.
+    public var id: String
+    /// What the user calls it. Defaults to the location.
+    public var name: String
     public var uri: String         // restic repository string: /path, sftp:..., s3:..., b2:..., rclone:...
     public var flags: [String]     // extra restic global flags, e.g. ["-o", "sftp.args=..."]
     public var password: SecretSource
     public var env: [String: SecretSource]
-    public init(uri: String = "", flags: [String] = [], password: SecretSource = .stored,
-                env: [String: SecretSource] = [:]) {
-        self.uri = uri; self.flags = flags; self.password = password; self.env = env
+    /// Shell command run before the preflight checks, e.g. `anylinuxfs mount …` (DECISIONS 23). Must be idempotent.
+    /// Reference-counted across runs that use this repository: only the first user runs it.
+    public var setupCommand: String
+    /// Seconds the setup command may take (a microVM boots, so generous).
+    public var setupTimeout: Double
+    /// Shell command run when the last run using this repository ends, whatever the outcome.
+    public var teardownCommand: String
+    public static let defaultSetupTimeout: Double = 120
+
+    public init(id: String = "", name: String = "", uri: String = "", flags: [String] = [], password: SecretSource = .stored,
+                env: [String: SecretSource] = [:], setupCommand: String = "", setupTimeout: Double = Repo.defaultSetupTimeout,
+                teardownCommand: String = "") {
+        self.id = id; self.name = name; self.uri = uri; self.flags = flags; self.password = password; self.env = env
+        self.setupCommand = setupCommand; self.setupTimeout = setupTimeout; self.teardownCommand = teardownCommand
     }
 
-    enum CodingKeys: String, CodingKey { case uri, flags, password, env }
+    enum CodingKeys: String, CodingKey { case id, name, uri, flags, password, env, setupCommand, setupTimeout, teardownCommand }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         uri = try c.decodeIfPresent(String.self, forKey: .uri) ?? ""
         flags = try c.decodeIfPresent([String].self, forKey: .flags) ?? []
         password = try c.decodeIfPresent(SecretSource.self, forKey: .password) ?? .stored
         env = try c.decodeIfPresent([String: SecretSource].self, forKey: .env) ?? [:]
+        setupCommand = try c.decodeIfPresent(String.self, forKey: .setupCommand) ?? ""
+        setupTimeout = try c.decodeIfPresent(Double.self, forKey: .setupTimeout) ?? Repo.defaultSetupTimeout
+        teardownCommand = try c.decodeIfPresent(String.self, forKey: .teardownCommand) ?? ""
     }
 
-    /// Identity of the repository itself, derived from its location. Keys the shared cache of snapshots
-    /// and the Keychain slots for typed secrets, so plans sharing a repository share both.
+    /// The id plans use: the stored id, or (for one built in code or lifted from an old config) the location key.
+    public var ref: String { id.isEmpty ? key : id }
+    public var displayName: String { name.isEmpty ? uri : name }
+    public var hasHooks: Bool {
+        !setupCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Identity of the location itself. Keys the shared cache of snapshots, the Keychain slots for typed secrets
+    /// and history rows, so it must not change when the repository object is renamed.
     public var key: String {
         var u = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         while u.count > 1 && u.hasSuffix("/") { u.removeLast() }
@@ -92,6 +121,9 @@ public struct Repo: Codable, Equatable, Hashable {
 
 public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var id: String
+    /// The repository this plan backs up to (`Repo.ref`). Persisted; `repo` is filled in from the config.
+    public var repositoryID: String
+    /// The referenced repository, linked by `Config` (not saved with the plan).
     public var repo: Repo
     public var paths: [String]
     public var excludes: [String]
@@ -113,35 +145,27 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var oneFileSystem: Bool
     /// Scheduled runs ask first (native notification: Run Now / Postpone 1 Hour / Skip); no answer means run.
     public var askFirst: Bool
-    /// Shell command run before the preflight checks, e.g. `anylinuxfs mount …` (DECISIONS 23). Must be idempotent.
-    /// Non-zero exit or timeout: the run couldn't start. Empty: none.
-    public var setupCommand: String
-    /// Seconds the setup command may take (a microVM boots, so generous).
-    public var setupTimeout: Double
-    /// Shell command run after the run whatever the outcome, e.g. unmount. Its failure is a note, not a status.
-    public var teardownCommand: String
-    public static let defaultSetupTimeout: Double = 120
 
     public init(id: String = "", repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
                 enabled: Bool = true, restoreOnly: Bool = false, extraTags: [String] = [],
-                expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false,
-                setupCommand: String = "", setupTimeout: Double = Plan.defaultSetupTimeout, teardownCommand: String = "") {
-        self.id = id; self.repo = repo; self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
+                expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false) {
+        self.id = id; self.repo = repo; self.repositoryID = repo.uri.isEmpty && repo.id.isEmpty ? "" : repo.ref
+        self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
         self.schedule = schedule; self.retention = retention; self.enabled = enabled
         self.restoreOnly = restoreOnly; self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
         self.excludeCaches = excludeCaches; self.oneFileSystem = oneFileSystem; self.askFirst = askFirst
-        self.setupCommand = setupCommand; self.setupTimeout = setupTimeout; self.teardownCommand = teardownCommand
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, repo, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
-        case setupCommand, setupTimeout, teardownCommand
+        case id, repositoryID, paths, excludes, excludeFiles, schedule, retention, enabled, restoreOnly, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
     }
+    /// Configs from before repositories were objects embedded the destination (and, briefly, hooks) in the plan.
+    enum LegacyKeys: String, CodingKey { case repo, setupCommand, setupTimeout, teardownCommand }
+
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
-        repo = try c.decodeIfPresent(Repo.self, forKey: .repo) ?? Repo()
         paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
         excludes = try c.decodeIfPresent([String].self, forKey: .excludes) ?? []
         excludeFiles = try c.decodeIfPresent([String].self, forKey: .excludeFiles) ?? []
@@ -154,9 +178,29 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         excludeCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeCaches) ?? true
         oneFileSystem = try c.decodeIfPresent(Bool.self, forKey: .oneFileSystem) ?? false
         askFirst = try c.decodeIfPresent(Bool.self, forKey: .askFirst) ?? false
-        setupCommand = try c.decodeIfPresent(String.self, forKey: .setupCommand) ?? ""
-        setupTimeout = try c.decodeIfPresent(Double.self, forKey: .setupTimeout) ?? Plan.defaultSetupTimeout
-        teardownCommand = try c.decodeIfPresent(String.self, forKey: .teardownCommand) ?? ""
+        if let rid = try c.decodeIfPresent(String.self, forKey: .repositoryID) {
+            repositoryID = rid
+            repo = Repo()
+        } else {  // legacy: lift the embedded destination; Config adds it to its repositories
+            let l = try d.container(keyedBy: LegacyKeys.self)
+            var r = try l.decodeIfPresent(Repo.self, forKey: .repo) ?? Repo()
+            r.setupCommand = try l.decodeIfPresent(String.self, forKey: .setupCommand) ?? r.setupCommand
+            r.setupTimeout = try l.decodeIfPresent(Double.self, forKey: .setupTimeout) ?? r.setupTimeout
+            r.teardownCommand = try l.decodeIfPresent(String.self, forKey: .teardownCommand) ?? r.teardownCommand
+            repo = r
+            repositoryID = r.uri.isEmpty ? "" : r.ref
+        }
+    }
+
+    public func encode(to e: Encoder) throws {
+        var c = e.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(repositoryID, forKey: .repositoryID)
+        try c.encode(paths, forKey: .paths); try c.encode(excludes, forKey: .excludes); try c.encode(excludeFiles, forKey: .excludeFiles)
+        try c.encode(schedule, forKey: .schedule); try c.encode(retention, forKey: .retention)
+        try c.encode(enabled, forKey: .enabled); try c.encode(restoreOnly, forKey: .restoreOnly); try c.encode(extraTags, forKey: .extraTags)
+        try c.encodeIfPresent(expectedWithinHours, forKey: .expectedWithinHours)
+        try c.encode(excludeCaches, forKey: .excludeCaches); try c.encode(oneFileSystem, forKey: .oneFileSystem)
+        try c.encode(askFirst, forKey: .askFirst)
     }
 
     /// Same tag convention as Backrest, so snapshots stay interchangeable.
@@ -167,21 +211,74 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
 }
 
 public struct Config: Codable, Equatable {
-    public var plans: [Plan] = []
+    public var repositories: [Repo] = []
+    public var plans: [Plan] = [] { didSet { adoptPlanRepositories() } }
     /// Optional restic binary override (shared by the app and the headless runner).
     public var resticPath: String?
+    /// Set when config.json existed but could not be read (it was moved aside). Never saved. Nothing that deletes
+    /// state (LaunchAgents, Keychain slots) may act on a config that failed to load.
+    public var loadFailed = false
+    /// Repositories lifted from an old config whose plans disagreed on hooks (the first non-empty set was kept).
+    public var legacyHookConflicts: [String] = []
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case plans, resticPath }
+    enum CodingKeys: String, CodingKey { case repositories, plans, resticPath }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
-        plans = try c.decodeIfPresent([Plan].self, forKey: .plans) ?? []
+        repositories = try c.decodeIfPresent([Repo].self, forKey: .repositories) ?? []
+        let decoded = try c.decodeIfPresent([Plan].self, forKey: .plans) ?? []
         resticPath = try c.decodeIfPresent(String.self, forKey: .resticPath)
+        // Old shape: each plan embedded its destination. Lift them, one repository per location.
+        for p in decoded where !p.repositoryID.isEmpty && !repositories.contains(where: { $0.ref == p.repositoryID }) {
+            repositories.append(p.repo)
+        }
+        for p in decoded where p.repo.hasHooks {
+            guard let i = repositories.firstIndex(where: { $0.ref == p.repositoryID }) else { continue }
+            if !repositories[i].hasHooks {
+                repositories[i].setupCommand = p.repo.setupCommand; repositories[i].setupTimeout = p.repo.setupTimeout
+                repositories[i].teardownCommand = p.repo.teardownCommand
+            } else if repositories[i].setupCommand != p.repo.setupCommand || repositories[i].teardownCommand != p.repo.teardownCommand {
+                legacyHookConflicts.append(repositories[i].displayName)
+            }
+        }
+        plans = decoded
+        link()
+    }
+
+    public func encode(to e: Encoder) throws {
+        var c = e.container(keyedBy: CodingKeys.self)
+        try c.encode(repositories, forKey: .repositories)
+        try c.encode(plans, forKey: .plans)
+        try c.encodeIfPresent(resticPath, forKey: .resticPath)
+    }
+
+    public func repository(_ ref: String) -> Repo? { repositories.first { $0.ref == ref } }
+
+    /// Adds or replaces a repository and refreshes every plan's copy of it.
+    public mutating func upsert(_ r: Repo) {
+        if let i = repositories.firstIndex(where: { $0.ref == r.ref }) { repositories[i] = r } else { repositories.append(r) }
+        link()
+    }
+
+    /// Plans that use a repository (deleting it is refused while any do).
+    public func plans(using ref: String) -> [Plan] { plans.filter { $0.repositoryID == ref } }
+
+    /// Fills each plan's `repo` from `repositories`.
+    public mutating func link() {
+        for i in plans.indices { if let r = repository(plans[i].repositoryID), plans[i].repo != r { plans[i].repo = r } }
+    }
+
+    /// A plan built in code (`Plan(repo:)`) brings its repository along: register it if it is new.
+    private mutating func adoptPlanRepositories() {
+        for p in plans where !p.repositoryID.isEmpty && repository(p.repositoryID) == nil && !p.repo.uri.isEmpty {
+            repositories.append(p.repo)
+        }
+        link()  // assigns only where a plan's copy differs, so this settles after one pass
     }
 }
 
 /// Values typed into the editor for `.stored` slots, used before (or instead of) reading the Keychain.
-public struct StoredSecrets: Equatable {
+public struct StoredSecrets: Equatable, Hashable, Codable {
     public var password: String?
     public var env: [String: String]
     public init(password: String? = nil, env: [String: String] = [:]) {
@@ -208,5 +305,73 @@ public struct OperationRecord: Codable, Identifiable, Equatable {
     public var pid: Int32?
     public init(kind: Kind, planID: String?, repoID: String, title: String) {
         self.kind = kind; self.planID = planID; self.repoID = repoID; self.title = title
+    }
+}
+
+/// A repository location as structured fields per backend, for the repository editor. `uri` is what restic gets.
+public struct RepoLocation: Equatable {
+    public enum Backend: String, CaseIterable, Identifiable {
+        case local = "Local or volume", sftp = "SFTP", rest = "REST server", s3 = "S3", b2 = "Backblaze B2"
+        case rclone = "rclone", other = "Other"
+        public var id: String { rawValue }
+
+        public struct Credential: Equatable { public let label: String; public let key: String; public let required: Bool }
+        /// What restic needs for this kind, as environment variables. Shown in the repository's main form.
+        public var credentials: [Credential] {
+            switch self {
+            case .b2: return [.init(label: "Account ID", key: "B2_ACCOUNT_ID", required: true),
+                              .init(label: "Account Key", key: "B2_ACCOUNT_KEY", required: true)]
+            case .s3: return [.init(label: "Access Key ID", key: "AWS_ACCESS_KEY_ID", required: true),
+                              .init(label: "Secret Access Key", key: "AWS_SECRET_ACCESS_KEY", required: true),
+                              .init(label: "Region", key: "AWS_DEFAULT_REGION", required: false)]
+            case .rest: return [.init(label: "Username", key: "RESTIC_REST_USERNAME", required: false),
+                                .init(label: "Password", key: "RESTIC_REST_PASSWORD", required: false)]
+            case .local, .sftp, .rclone, .other: return []
+            }
+        }
+    }
+    public var backend: Backend = .local
+    public var path = ""       // local path; or the path within the host / bucket / remote
+    public var host = ""       // sftp host, s3 endpoint
+    public var user = ""       // sftp user
+    public var bucket = ""     // s3 / b2 bucket; rclone remote
+    public var url = ""        // rest URL; other: the whole string
+    public init() {}
+
+    public init(uri: String) {
+        func split(_ s: Substring, _ sep: Character) -> (String, String) {
+            guard let i = s.firstIndex(of: sep) else { return (String(s), "") }
+            return (String(s[..<i]), String(s[s.index(after: i)...]))
+        }
+        if uri.isEmpty || uri.hasPrefix("/") || uri.hasPrefix("~") { backend = .local; path = uri }
+        else if uri.hasPrefix("sftp:") && !uri.hasPrefix("sftp://") {
+            backend = .sftp
+            let (who, p) = split(uri.dropFirst(5), ":")
+            if who.contains("@") { let (u, h) = split(Substring(who), "@"); user = u; host = h } else { host = who }
+            path = p
+        } else if uri.hasPrefix("rest:") { backend = .rest; url = String(uri.dropFirst(5)) }
+        else if uri.hasPrefix("s3:") {
+            backend = .s3
+            let r = Substring(uri.dropFirst(3))
+            // Keep an explicit scheme (http:// for a local MinIO) as part of the endpoint.
+            var scheme = "", body = r
+            if let s = r.range(of: "://") { scheme = String(r[..<s.upperBound]); body = r[s.upperBound...] }
+            let (h, rest) = split(body, "/"); host = scheme + h
+            let (b, p) = split(Substring(rest), "/"); bucket = b; path = p
+        } else if uri.hasPrefix("b2:") { backend = .b2; let (b, p) = split(uri.dropFirst(3), ":"); bucket = b; path = p }
+        else if uri.hasPrefix("rclone:") { backend = .rclone; let (b, p) = split(uri.dropFirst(7), ":"); bucket = b; path = p }
+        else { backend = .other; url = uri }
+    }
+
+    public var uri: String {
+        switch backend {
+        case .local: return path
+        case .sftp: return "sftp:" + (user.isEmpty ? "" : user + "@") + host + ":" + path
+        case .rest: return url.isEmpty ? "" : "rest:" + url
+        case .s3: return "s3:" + (host.isEmpty ? "s3.amazonaws.com" : host) + "/" + bucket + (path.isEmpty ? "" : "/" + path)
+        case .b2: return "b2:" + bucket + ":" + path
+        case .rclone: return "rclone:" + bucket + ":" + path
+        case .other: return url
+        }
     }
 }

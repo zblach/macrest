@@ -147,7 +147,21 @@ public enum ProbeResult: Equatable { case ok, notInitialized, failed(String) }
 
 public struct Restic {
     public let binary: URL
-    public init(binary: URL) { self.binary = binary }
+    /// Environment with the repository's secrets already resolved (one run reads them once); nil resolves per call.
+    public let env: [String: String]?
+    /// macrest-run, when set: restic is started through `macrest-run restic …`, which resolves the secrets itself, so
+    /// the app never reads a secret and only the runner needs Keychain access (DECISIONS 24).
+    public let broker: URL?
+    public init(binary: URL, env: [String: String]? = nil, broker: URL? = nil) {
+        self.binary = binary; self.env = env; self.broker = broker
+    }
+
+    /// This restic with `repo`'s secrets resolved now, for every call of one run.
+    public func resolving(_ repo: Repo, stored: StoredSecrets? = nil) async throws -> Restic {
+        let base = ProcessInfo.processInfo.environment
+        let env = try await Task.detached { try ResticEnv.make(repo: repo, base: base, stored: stored) }.value
+        return Restic(binary: binary, env: env)
+    }
 
     public static func locate(override: String? = nil) -> URL? {
         var c: [String] = []
@@ -163,11 +177,19 @@ public struct Restic {
                     onStdout: @escaping (String) -> Void = { _ in }) async throws -> ResticResult {
         if job?.cancelled == true { throw CancellationError() }
         let p = Process()
-        p.executableURL = binary
-        p.arguments = repo.flags + args
         let base = ProcessInfo.processInfo.environment
-        // Resolving may run a user command (e.g. `op read`), so keep it off the cooperative pool's critical path.
-        p.environment = try await Task.detached { try ResticEnv.make(repo: repo, base: base, stored: stored) }.value
+        if let broker = broker {
+            p.executableURL = broker
+            p.arguments = ["restic"] + args  // the runner adds the repository's flags itself
+            p.environment = try ResticBroker.request(repo: repo, stored: stored, base: base)
+        } else {
+            p.executableURL = binary
+            p.arguments = repo.flags + args
+            if let env = env { p.environment = env } else {
+                // Resolving may run a user command (e.g. `op read`), so keep it off the cooperative pool's critical path.
+                p.environment = try await Task.detached { try ResticEnv.make(repo: repo, base: base, stored: stored) }.value
+            }
+        }
         let out = Pipe(), err = Pipe()
         p.standardOutput = out; p.standardError = err
         p.standardInput = FileHandle.nullDevice
@@ -214,6 +236,9 @@ public struct Restic {
         do {
             let r = try await run(["cat", "config"], repo: repo, stored: stored, job: job)
             if r.status == 0 { return .ok }
+            // restic ≥ 0.17: 10 = no repository at that location, 12 = wrong password.
+            if r.status == 10 { return .notInitialized }
+            if r.status == 12 { return .failed("Wrong password for this repository.") }
             let e = r.stderr
             if e.contains("Is there a repository") || e.contains("unable to open config file") { return .notInitialized }
             return .failed(Self.fail(r, "cat").message)

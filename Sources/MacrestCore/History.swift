@@ -30,6 +30,14 @@ public enum History {
         log       TEXT
     );
     CREATE INDEX IF NOT EXISTS runs_plan_started ON runs (plan_id, started DESC);
+    CREATE TABLE IF NOT EXISTS observations (
+        plan_id   TEXT NOT NULL,
+        repo_key  TEXT NOT NULL,
+        at        REAL NOT NULL,
+        count     INTEGER NOT NULL,
+        newest    REAL
+    );
+    CREATE INDEX IF NOT EXISTS observations_plan_at ON observations (plan_id, at DESC);
     """
 
     private static func open() -> OpaquePointer? {
@@ -118,6 +126,42 @@ public enum History {
                 r.end = r.start
             }
             out.append(r)
+        }
+        return out
+    }
+
+    /// Records what a repository showed for a plan (insert only: an observation is a fact, DECISIONS 26).
+    public static func observe(_ o: SnapshotObservation) {
+        guard let db = open() else { return }
+        defer { sqlite3_close(db) }
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "INSERT INTO observations (plan_id, repo_key, at, count, newest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                                 -1, &st, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(st) }
+        bind(st, 1, o.planID); bind(st, 2, o.repoKey)
+        sqlite3_bind_double(st, 3, o.at.timeIntervalSince1970)
+        sqlite3_bind_int(st, 4, Int32(o.count))
+        bind(st, 5, o.newest?.timeIntervalSince1970)
+        sqlite3_step(st)
+        sqlite3_exec(db, "DELETE FROM observations WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY at DESC) AS rn FROM observations) WHERE rn > 50)", nil, nil, nil)
+        DistributedNotificationCenter.default().postNotificationName(.init(notification), object: nil, userInfo: nil, deliverImmediately: true)
+    }
+
+    /// The latest observation per plan.
+    public static func latestObservations() -> [String: SnapshotObservation] {
+        guard let db = open() else { return [:] }
+        defer { sqlite3_close(db) }
+        var st: OpaquePointer?
+        let sql = "SELECT plan_id, repo_key, MAX(at), count, newest FROM observations GROUP BY plan_id"
+        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return [:] }
+        defer { sqlite3_finalize(st) }
+        var out: [String: SnapshotObservation] = [:]
+        while sqlite3_step(st) == SQLITE_ROW {
+            guard let plan = text(st, 0) else { continue }
+            out[plan] = SnapshotObservation(planID: plan, repoKey: text(st, 1) ?? "",
+                                            at: Date(timeIntervalSince1970: sqlite3_column_double(st, 2)),
+                                            count: Int(sqlite3_column_int(st, 3)),
+                                            newest: sqlite3_column_type(st, 4) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(st, 4)))
         }
         return out
     }

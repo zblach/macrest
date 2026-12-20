@@ -10,6 +10,7 @@ struct ContentView: View {
     @EnvironmentObject var app: AppState
     @State private var selection: Selection?
     @State private var editing: Plan?
+    @State private var editingRepo: Repo?
 
     var body: some View {
         NavigationSplitView {
@@ -52,6 +53,8 @@ struct ContentView: View {
                     Menu {
                         Button("New Backup…") { editing = Plan() }
                         Button("Open Existing Repository…") { editing = Plan(enabled: false, restoreOnly: true) }
+                        Divider()
+                        Button("New Repository…") { editingRepo = Repo() }
                     } label: { Label("Add", systemImage: "plus") }
                 }
             }
@@ -62,7 +65,12 @@ struct ContentView: View {
             }
         }
         .sheet(item: $editing) { PlanEditor(plan: $0).environmentObject(app) }
-        .onAppear { if selection == nil { selection = DemoLaunch.selection } }
+        .sheet(item: $editingRepo) { RepositoryEditor(repo: $0).environmentObject(app) }
+        .onAppear {
+            if selection == nil { selection = DemoLaunch.selection }
+            if editing == nil, let id = DemoLaunch.editPlan { editing = app.config.plans.first { $0.id == id } }
+            if editingRepo == nil, let r = DemoLaunch.editRepo { editingRepo = r == "new" ? Repo() : app.config.repository(r) }
+        }
         .alert("macrest", isPresented: Binding(get: { app.alert != nil }, set: { if !$0 { app.alert = nil } })) {
             Button("OK") {}
         } message: { Text(app.alert ?? "") }
@@ -170,7 +178,11 @@ struct PlanView: View {
         Form {
             Section { StatusCard(plan: plan) }
             Section("Details") {
-                LabeledContent("Destination", value: plan.repo.uri)
+                LabeledContent("Repository", value: plan.repo.displayName)
+                if plan.repo.displayName != plan.repo.uri { LabeledContent("Location", value: plan.repo.uri) }
+                if !plan.restoreOnly {
+                    LabeledContent("Snapshots", value: app.snapshotSummary(plan) ?? "Not checked yet · open Snapshots to look")
+                }
                 LabeledContent("Paths") {
                     VStack(alignment: .trailing) {
                         ForEach(plan.paths, id: \.self) { Text($0).font(.callout.monospaced()) }
@@ -377,6 +389,13 @@ enum DemoLaunch {
         return s == "activity" ? .activity : .plan(s)
     }
     static var showLegend: Bool { demo && env["MACREST_LEGEND"] == "1" }
+    /// MACREST_EDIT=<plan id> opens its editor; MACREST_EDIT_TEST=1 also presses Test Connection.
+    static var editPlan: String? { demo ? env["MACREST_EDIT"].flatMap { $0.isEmpty ? nil : $0 } : nil }
+    static var autoTest: Bool { demo && env["MACREST_EDIT_TEST"] == "1" }
+    /// MACREST_EDIT_REPO=<repository id>|new opens the repository editor (MACREST_EDIT_TEST=1 also tests it).
+    /// MACREST_OPTIONS=1 opens the repository sheet's Options.
+    static var openOptions: Bool { demo && env["MACREST_OPTIONS"] == "1" }
+    static var editRepo: String? { demo ? env["MACREST_EDIT_REPO"].flatMap { $0.isEmpty ? nil : $0 } : nil }
     static var appearance: NSAppearance.Name? {
         guard demo else { return nil }
         switch env["MACREST_APPEARANCE"] {

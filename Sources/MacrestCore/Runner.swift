@@ -62,6 +62,16 @@ public final class BackupRunner {
         return (plan, bin)
     }
 
+    /// restic with the repository's secrets read now, once. A secret that can't be read means the run couldn't start.
+    static func resolved(_ bin: URL, _ repo: Repo) async throws -> Restic {
+        do { return try await Restic(binary: bin).resolving(repo) } catch {
+            throw PreflightError("Cannot read the repository’s secrets: " + error.localizedDescription)
+        }
+    }
+
+    /// The repository's shared setup, held from the halt probe (if it passed) through the end of the run.
+    private var repoUse: RepoUse?
+
     private func setStep(_ step: Preflight.Step?) {
         guard var s = status else { return }
         s.step = step?.label
@@ -137,10 +147,15 @@ public final class BackupRunner {
         do {
             let (plan, bin) = try Self.validate(plan, planID: planID, config: config)
             let repo = plan.repo
-            let restic = Restic(binary: bin)
             // Preflight (DECISIONS 23): setup first, since the checks after it can only pass once it has run.
-            if !plan.setupCommand.trimmingCharacters(in: .whitespaces).isEmpty { setStep(.setup) }
-            try await Preflight.setup(plan, job: job)
+            // Setup belongs to the repository and is shared with other runs using it (DECISIONS 25).
+            if repoUse == nil {
+                if plan.repo.hasHooks { setStep(.setup) }
+                repoUse = try await RepoUse.acquire(plan.repo, planID: planID, job: job)
+            }
+            // Secrets are read once per run, after setup (a password file may live on what setup mounts) and reused
+            // by every restic call below (DECISIONS 24).
+            let restic = try await Self.resolved(bin, plan.repo)
             if let problem = await Preflight.checks(plan, restic: restic, job: job, step: { [weak self] in self?.setStep($0) }) {
                 throw PreflightError(problem)
             }
@@ -163,6 +178,11 @@ public final class BackupRunner {
             }
             rec.status = .success
             rec.message = msg
+            // Record what the repository now shows for this plan, with the secrets already in hand, so the app can show
+            // health and counts from the log without ever reading a secret at launch (DECISIONS 26).
+            if let snaps = try? await restic.snapshots(repo: repo) {
+                History.observe(FreshnessCheck.observation(plan, snapshots: snaps, hosts: host.all))
+            }
         } catch {
             if job.cancelled || error is CancellationError {
                 rec.status = .cancelled
@@ -176,10 +196,12 @@ public final class BackupRunner {
                 detail = (error as? ResticError)?.detail ?? ""
             }
         }
-        // Teardown runs whatever the outcome (also after a failed setup, to clean up a half-done mount).
-        if let plan = plan, let note = await Preflight.teardown(plan) {
+        // Leaving the repository: the last run using it tears down, whatever the outcome. (A failed setup has
+        // already torn down inside acquire.)
+        if let use = repoUse, let note = await use.release(planID: planID) {
             rec.message += (rec.message.isEmpty ? "" : " · ") + note
         }
+        repoUse = nil
 
         finished = true
         transition = HaltPolicy.transition(priorFailures: priorFailures, status: rec.status)
@@ -192,45 +214,50 @@ public final class BackupRunner {
         return rec
     }
 
-    /// A halted plan's quiet tick: setup + preflight without recording anything. nil means it would start now
-    /// (setup is left up for the real run, which re-runs it idempotently); otherwise the problem, torn down again.
+    /// A halted plan's quiet tick: setup + preflight without recording anything. nil means it would start now, and the
+    /// repository stays joined for the real run; otherwise the problem, after leaving (and tearing down if last).
     private func haltProbe(_ plan: Plan, config: Config) async -> String? {
         guard let (plan, bin) = try? Self.validate(plan, planID: planID, config: config) else { return nil }
+        let use: RepoUse
+        do { use = try await RepoUse.acquire(plan.repo, planID: planID, job: job) } catch { return error.localizedDescription }
         var problem: String?
         do {
-            try await Preflight.setup(plan, job: job)
-            problem = await Preflight.checks(plan, restic: Restic(binary: bin), job: job)
+            problem = await Preflight.checks(plan, restic: try await Self.resolved(bin, plan.repo), job: job)
         } catch {
             problem = error.localizedDescription
         }
-        if problem != nil { _ = await Preflight.teardown(plan) }
+        if problem != nil { _ = await use.release(planID: planID) } else { repoUse = use }
         return problem
     }
 
     /// `macrest-run preflight <plan>`: the preamble without restic and without a history row. Leaves the machine as it
     /// found it: the setup command runs, and so does the teardown. Returns a process exit code.
-    public static func preflight(planID: String, report: (String) -> Void) async -> Int32 {
-        guard let lock = RunLock.tryAcquire(AppPaths.lock(planID)) else {
+    /// `edited`: a plan from the editor that may not be saved yet (`macrest-run preflight -`); its repository must be.
+    public static func preflight(planID: String, edited: Plan? = nil, report: (String) -> Void) async -> Int32 {
+        let lockName = planID.isEmpty ? "preflight-unsaved" : planID
+        guard let lock = RunLock.tryAcquire(AppPaths.lock(lockName)) else {
             report("A backup of \(planID) is running; preflight skipped.")
             return 0
         }
         defer { withExtendedLifetime(lock) {} }
         let config = ConfigStore.load()
-        let found = config.plans.first { $0.id == planID }
+        var found = edited ?? config.plans.first { $0.id == planID }
+        if edited != nil, let r = config.repository(found?.repositoryID ?? "") { found?.repo = r }
         let plan: Plan, bin: URL
         do { (plan, bin) = try validate(found, planID: planID, config: config) } catch {
             report("Invalid: \(error.localizedDescription)")
             return 2
         }
         var problem: String?
+        var use: RepoUse?
         do {
-            if !plan.setupCommand.trimmingCharacters(in: .whitespaces).isEmpty { report(Preflight.Step.setup.label) }
-            try await Preflight.setup(plan)
-            problem = await Preflight.checks(plan, restic: Restic(binary: bin)) { report($0.label) }
+            if plan.repo.hasHooks { report(Preflight.Step.setup.label) }
+            use = try await RepoUse.acquire(plan.repo, planID: planID)
+            problem = await Preflight.checks(plan, restic: try await resolved(bin, plan.repo)) { report($0.label) }
         } catch {
             problem = error.localizedDescription
         }
-        if let note = await Preflight.teardown(plan) { report("Note: \(note)") }
+        if let note = await use?.release(planID: planID) { report("Note: \(note)") }
         report(problem.map { "Couldn’t start · \($0)" } ?? "Ready")
         return problem == nil ? 0 : 1
     }

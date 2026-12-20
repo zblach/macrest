@@ -36,7 +36,7 @@ Backends (1Password, Bitwarden, Vault...) are command templates, not new enum ca
 serves the repo password and every environment credential. The Keychain source has an item picker that reads only
 service/account names. Rejected: a custom text syntax in the UI (kept in core as `EnvSpec`, to be removed).
 
-## 7. Health comes from the repository
+## 7. Health comes from the repository (amended by 26: from the execution log, which records what the repository showed)
 A plan is overdue when the repository has no snapshot from this install's hosts (see 19) carrying the plan's tags within a window
 derived from the schedule (override: "Warn after"). "Extra tags" lets a plan adopt pre-macrest snapshots.
 This catches backups that silently stopped running, which a last-run record cannot. Not yet decided: pruning of
@@ -246,7 +246,7 @@ mode (system yellow is ~1.3:1 on a light sidebar); one appearance is ever on scr
 Like a flight: if a preflight check fails, the run doesn't take off. restic never starts, and the outcome is
 **Couldn't start** with the actual reason ("Couldn't start · zpool not reachable after setup"). It is never `failed`
 (reserved for restic erroring after takeoff) and never `cancelled` (that word implies someone chose it: Stop).
-- **Order** (the preamble): 1. static: lock, plan valid, restic found; 2. the plan's optional **setup command**
+- **Order** (the preamble): 1. static: lock, plan valid, restic found; 2. the repository's optional **setup command** (25)
   (e.g. `anylinuxfs mount …`), per-plan timeout, generous by default (a microVM boots); 3. destination checks, which
   confirm setup worked: mounted (the `df` probe), remote endpoint reachable (TCP connect to the URI's host:port),
   repo + secret valid (`restic cat config`); 4. sources readable (where missing Full Disk Access shows up).
@@ -264,9 +264,80 @@ Like a flight: if a preflight check fails, the run doesn't take off. restic neve
   destination"), like every other active state.
 - `macrest-run preflight <plan>` runs steps 1–4 without restic; the app runs it on save and at launch (13).
 - The Cancelled legend line stays user intent only: "You stopped it."
-- Built: `setupCommand` / `setupTimeout` / `teardownCommand` on the plan (editor: "Before and after"), `couldnt_start`
+- Built: `setupCommand` / `setupTimeout` / `teardownCommand`, now on the repository (25), `couldnt_start`
   status, `macrest-run preflight <plan>`, Test Connection runs the full preflight when a plan has hooks. Not yet: running
   preflight automatically on save or at launch (at launch it would boot every plan's setup unasked).
+
+## 24. Secrets are read once per run, and only by macrest-run
+Two Keychain prompts per backup came from two readers: restic ran the password command (`security …`, `op read …`) on
+each call (preflight `cat config`, backup, forget), and the app read secrets itself (snapshot listing at launch, the
+editor), which is a second binary in the Keychain's eyes.
+- macrest-run resolves every secret once per run, after setup (a password file may live on what setup mounts), and
+  hands it to each restic call of that run as `RESTIC_PASSWORD` / the env value: in the child's environment, never argv,
+  never a file. Not cached across runs. A secret that can't be read means the run couldn't start (23).
+- The app never reads a secret. Its restic calls go through `macrest-run restic <args>`, which resolves the secrets
+  and execs restic (output, status and signals pass through). macrest's own Keychain slots are written by
+  `macrest-run secret set|delete <account>` (value on stdin), so the runner is the item's trusted app; the editor no
+  longer reads stored values back (an empty field keeps what is saved).
+- "Always Allow" only sticks while the runner's signature stays the same: sign with the self-signed identity from
+  `scripts/make-signing-identity.sh`. Ad-hoc builds are a new app to the Keychain on every rebuild.
+- A password file stays a file path for restic to read (no prompt, nothing held in memory).
+- **Scoped Keychain access**: macrest-run reads every Keychain secret itself with `SecItemCopyMatching` (picked
+  "Keychain item" sources as well as macrest's own slots). Nothing runs `/usr/bin/security`: "Always Allow" on it
+  would open the item to any process that runs that tool. The prompt names macrest-run, and allowing adds only that
+  signed binary to the item's access list. The editor's item picker lists names only (`kSecReturnAttributes`, never
+  `kSecReturnData`), which needs no grant and shows no prompt (checked in the VM). Older "security" entries in an
+  item's access list can be removed in Keychain Access.
+
+## 25. Repositories are objects; hooks belong to them and are shared
+The plan editor repeated repository setup for every backup. A repository is now its own object in config.json
+(`repositories`), and plans reference it by `repositoryID`.
+- A repository holds: name, location (picked by kind: local/volume, SFTP, REST, S3, B2, rclone, other, with structured
+  fields), password source, backend credentials, extra flags, and the setup/teardown hooks with the setup timeout.
+  Hooks describe how to reach the destination, so they moved off the plan (amends 23).
+- `Repo.key` (hash of the location) still keys Keychain slots, the snapshot cache and history, so renaming a
+  repository or adding plans to it loses nothing. `id` is the stable reference plans hold.
+- **Shared setup, reference-counted with kernel locks** (`run/repo-<key>.users` shared lock per user, `.hook`
+  exclusive lock around each decision): the first user runs setup, the last to leave runs teardown. A crashed run's
+  lock is released by the kernel, so the count can't drift. The runner, `macrest-run preflight` and the app's Test
+  Connection all go through it, so testing never unmounts a pool under a running backup.
+- **Test Connection decides new vs existing** by restic's exit codes (10 = no repository, 12 = wrong password):
+  green "Existing repository · N snapshots", orange "No repository here" with an explicit Initialize button, red
+  otherwise. Never initializes silently; initializing runs the repository's setup first.
+- **Plan editor**: name, repository picker (or New Repository…, which opens the repository sheet and returns it
+  selected), what to back up, when, keep. Everything with a default (enabled, ask first, excludes, cache/volume
+  switches, tags, warn after) is under Options. The repository editor shows kind + location + password + the light;
+  credentials, flags and hooks are under Options.
+- Old configs (plans embedding their repository and, briefly, hooks) load unchanged: each location becomes one
+  repository, and hooks found on any of its plans move to it. An unreadable config is never treated as "no plans":
+  agents are not synced and nothing is saved until it is fixed.
+- The restic broker (24) now takes a repository spec but picks restic itself, refuses option/repository/password
+  arguments, and reads macrest's own Keychain slots only for a saved repository with the same location and flags.
+- Not yet: repositories with no plan are listed only in the plan editor's picker; deleting a repository has no UI
+  (it will be refused while any plan uses it).
+
+## 26. The app reads the execution log, not the repository; launch reads no secrets
+The source of truth is the intents and the execution log (16, 17). What a repository showed is recorded there as an
+observation, a fact like any other: "at T, plan P had N matching snapshots, the newest at X" (`observations`, insert only).
+- **macrest-run writes one at the end of every successful backup**, listing snapshots with the secrets it already holds
+  for that run (24). The app writes one whenever the user lists snapshots (Snapshots tab).
+- **The app's health, overdue alarm and counts are computed from the log only**: the latest observation, or a later
+  successful run (which always ends in a snapshot), whichever is newer. Shown as "17 snapshots · as of today 03:30".
+- **Launch, wake and saving a plan or repository make no restic calls and read no secrets.** Snapshots are fetched live
+  only when the user opens something that needs them (Snapshots tab, restore, check, Test Connection), through
+  macrest-run, and kept in memory for the session.
+- Still catches backups that silently stopped: with nothing running, the newest recorded snapshot ages past the window
+  and the plan turns overdue. Trade-off: snapshots made outside macrest (another Mac, a manual restic run) count once
+  a run or the Snapshots tab has observed them, not at launch.
+
+## 27. One editor shell for repositories and plans
+Repository and plan stay separate types (one repository serves many plans and owns the shared setup/teardown), but
+their editors are one scaffold: the form, a collapsible Options section, and a footer with the test (button, light,
+word, reason), Cancel and Save. The repository's test is Test Connection; the plan's is `macrest-run preflight -` on
+the edited plan (setup, destination, server, password, sources readable, teardown), run by the runner so Full Disk
+Access and Keychain grants are the ones a real backup has. Shared save rule: Save is enabled when the fields are
+valid; without a green light it asks "Save without a passing test?", so a destination that is offline right now can
+still be saved deliberately. Any edit makes the light untested again.
 
 ## Open
 Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).

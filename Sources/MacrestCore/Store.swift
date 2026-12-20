@@ -43,13 +43,17 @@ public enum ConfigStore {
     public static func load() -> Config {
         guard let d = try? Data(contentsOf: AppPaths.config) else { return Config() }
         if let c = try? JSONDecoder().decode(Config.self, from: d) { return c }
-        // Unreadable config: keep it for inspection instead of overwriting it on the next save.
+        // Unreadable config: keep it for inspection instead of overwriting it on the next save, and say so, so
+        // nothing treats "unreadable" as "no plans" (that would remove every LaunchAgent).
         let bak = AppPaths.config.appendingPathExtension("bak")
         try? FileManager.default.removeItem(at: bak)
         try? FileManager.default.moveItem(at: AppPaths.config, to: bak)
-        return Config()
+        var c = Config()
+        c.loadFailed = true
+        return c
     }
     public static func save(_ c: Config) {
+        guard !c.loadFailed else { return }  // never overwrite with the empty stand-in for an unreadable file
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let d = try? e.encode(c) { try? writePrivate(d, to: AppPaths.config) }
     }
@@ -85,6 +89,20 @@ public enum Keychain {
             .sorted { ($0.service, $0.account) < ($1.service, $1.account) }
     }
 
+    /// Any generic password's secret, by service + account (a "Keychain item" source). Only macrest-run calls this.
+    public static func readItem(service: String, account: String) -> String? {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
+                                kSecAttrAccount as String: account,
+                                kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        var s = String(decoding: d, as: UTF8.self)
+        while s.hasSuffix("\n") || s.hasSuffix("\r") { s.removeLast() }
+        return s
+    }
+
     public static func loadValue(account: String) -> String? {
         var q = base(account)
         q[kSecReturnData as String] = true
@@ -109,5 +127,43 @@ public enum Keychain {
     public static func deleteSlots(of repo: Repo) {
         deleteValue(account: repo.key + "/password")
         for k in repo.env.keys { deleteValue(account: repo.key + "/env/" + k) }
+    }
+}
+
+/// How a chosen Keychain item is shown. A generic password is identified by service + account together, so the
+/// account is shown only when another item shares the service (otherwise it is noise).
+public enum KeychainLabel {
+    public static func label(service: String, account: String, among items: [(service: String, account: String)]) -> String {
+        let shared = items.filter { $0.service == service }.count > 1
+        return shared ? "\(service) · \(account)" : service
+    }
+}
+
+/// The Test Connection light in the plan editor: untested (orange), testing, connected (green), failed (red).
+/// `key` fingerprints the inputs (repository, password and credential sources, typed values): any change makes it
+/// untested again, and a result for inputs that changed while the test ran is dropped.
+public struct ConnectionLight: Equatable {
+    /// `empty`: reachable, but there is no repository there yet (orange: initialize it, never silently).
+    public enum State: Equatable { case untested, testing, connected, empty, failed(String) }
+    public private(set) var state: State = .untested
+    private var key: Int?
+    public init() {}
+
+    public mutating func begin(_ key: Int) { state = .testing; self.key = key }
+    public mutating func finish(_ key: Int, error: String?) {
+        guard key == self.key, state == .testing else { return }
+        state = error.map { .failed($0) } ?? .connected
+    }
+    /// The editors' shared save rule: Save is allowed once the fields are valid, but without a passing test it asks
+    /// first ("Save without a passing test?"), so an offline destination can still be saved on purpose.
+    public var saveNeedsConfirmation: Bool { state != .connected }
+
+    public mutating func finishEmpty(_ key: Int) {
+        guard key == self.key, state == .testing else { return }
+        state = .empty
+    }
+    public mutating func inputsChanged(_ key: Int) {
+        guard key != self.key else { return }
+        state = .untested; self.key = nil
     }
 }

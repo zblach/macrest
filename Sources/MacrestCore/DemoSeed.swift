@@ -19,9 +19,10 @@ public enum DemoSeed {
         for ext in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: dir + "/history.sqlite" + ext) }
 
         let kc = { (s: String) in SecretSource.keychain(service: s, account: "restic") }
-        let b2 = Repo(uri: "b2:demo-bucket:sample", password: kc("demo-cloud-pass"),
-                      env: ["B2_ACCOUNT_ID": kc("demo-cloud-keyid"), "B2_ACCOUNT_KEY": kc("demo-cloud-key")])
-        let ssd = Repo(uri: "/Volumes/DEMO-USB/restic", password: kc("demo-usb-pass"))
+        let b2 = Repo(id: "demo-b2", name: "Demo B2 bucket", uri: "b2:demo-bucket:sample", password: kc("demo-cloud-pass"),
+                      env: ["B2_ACCOUNT_ID": kc("demo-cloud-keyid"), "B2_ACCOUNT_KEY": kc("demo-cloud-key"),
+                            "RESTIC_COMPRESSION": .command("echo max"), "RESTIC_PACK_SIZE": .file("~/demo-pack-size")])
+        let ssd = Repo(id: "demo-usb", name: "Demo USB drive", uri: "/Volumes/DEMO-USB/restic", password: kc("demo-usb-pass"))
         // Looks 1Password-backed, but points at a stub `op` inside the demo dir that prints a dummy value,
         // so the demo can never invoke the real `op` CLI or prompt 1Password.
         let bin = dir + "/bin"
@@ -29,16 +30,16 @@ public enum DemoSeed {
         let stub = bin + "/op"
         try? "#!/bin/sh\n# macrest demo stub: stands in for the 1Password CLI\necho demo-not-a-real-secret\n".write(toFile: stub, atomically: true, encoding: .utf8)
         chmod(stub, 0o755)
-        let nas = Repo(uri: "sftp:demo-nas:/tank/demo-restic", password: .command("\(stub) read op://Demo/demo-restic/password"))
+        let nas = Repo(id: "demo-nas", name: "Demo NAS", uri: "sftp:demo-nas:/tank/demo-restic", password: .command("\(stub) read op://Demo/demo-restic/password"))
         // Real local restic repositories, created by scripts/demo-repos.sh with a password file, so the Snapshots tab
         // and the browser have genuine data. (The cloud/usb/nas plans stay unreachable on purpose: they are the failure demos.)
         let pw = SecretSource.file(dir + "/password")
-        let docs = Repo(uri: dir + "/repos/notes", password: pw)
-        let archive = Repo(uri: dir + "/repos/archive", password: pw)
+        let docs = Repo(id: "demo-notes", name: "Demo notes (local)", uri: dir + "/repos/notes", password: pw)
+        let archive = Repo(id: "demo-archive", name: "Demo archive (local)", uri: dir + "/repos/archive", password: pw)
 
-        let sched = Plan(id: "demo-scheduled", repo: Repo(uri: dir + "/repos/scheduled", password: pw), paths: ["/tmp/demo-src/projects"],
+        let sched = Plan(id: "demo-scheduled", repo: Repo(id: "demo-scheduled", name: "Demo projects (local)", uri: dir + "/repos/scheduled", password: pw), paths: ["/tmp/demo-src/projects"],
                          schedule: Schedule(kind: .daily, hour: 3, minute: 30, weekdays: [1, 3, 5]))
-        let running = Plan(id: "demo-running", repo: Repo(uri: dir + "/repos/running", password: pw), paths: ["/tmp/demo-src/media"],
+        let running = Plan(id: "demo-running", repo: Repo(id: "demo-running", name: "Demo media (local)", uri: dir + "/repos/running", password: pw), paths: ["/tmp/demo-src/media"],
                            schedule: Schedule(kind: .daily, hour: 1, minute: 0))
         // A pool behind a setup command (DECISIONS 23). The "mounter" is a stub in the demo dir, never the real
         // anylinuxfs: mount reports a missing pool, so preflight stops and the run couldn't start.
@@ -46,9 +47,9 @@ public enum DemoSeed {
         try? "#!/bin/sh\n# macrest demo stub: stands in for a mount helper\ncase \"$1\" in\n  mount) echo \"zpool demo-tank: no such pool (is the disk attached?)\" >&2; exit 1 ;;\n  *) exit 0 ;;\nesac\n"
             .write(toFile: mounter, atomically: true, encoding: .utf8)
         chmod(mounter, 0o755)
-        let pool = Plan(id: "demo-pool", repo: Repo(uri: "/Volumes/DEMO-POOL/restic", password: pw), paths: ["/tmp/demo-src/projects"],
-                        schedule: Schedule(kind: .daily, hour: 4, minute: 0),
-                        setupCommand: "\(mounter) mount demo-tank", setupTimeout: 90, teardownCommand: "\(mounter) unmount demo-tank")
+        let poolRepo = Repo(id: "demo-pool", name: "Demo pool", uri: "/Volumes/DEMO-POOL/restic", password: pw,
+                            setupCommand: "\(mounter) mount demo-tank", setupTimeout: 90, teardownCommand: "\(mounter) unmount demo-tank")
+        let pool = Plan(id: "demo-pool", repo: poolRepo, paths: ["/tmp/demo-src/projects"], schedule: Schedule(kind: .daily, hour: 4, minute: 0))
 
         var cfg = Config()
         cfg.plans = [
@@ -63,6 +64,9 @@ public enum DemoSeed {
             pool,
             Plan(id: "demo-archive", repo: archive, enabled: false, restoreOnly: true),
         ]
+        // A repository no plan uses yet, at an empty folder: Test Connection says "No repository here" (orange).
+        try? FileManager.default.createDirectory(atPath: dir + "/repos/fresh", withIntermediateDirectories: true)
+        cfg.upsert(Repo(id: "demo-fresh", name: "Demo fresh folder", uri: dir + "/repos/fresh", password: pw))
         ConfigStore.save(cfg)
         History.ensureExists()
 
@@ -143,6 +147,12 @@ public enum DemoSeed {
         let dd = plans[3]
         // offsets match the snapshots made by scripts/demo-repos.sh (latest ~3 h ago, so the plan reads as fresh)
         for d in stride(from: 13, through: 0, by: -1) { run(dd, Double(d) * day + 3 * hour, dur: 14, .success, added(d)) }
+
+        // What the last runs recorded about the repositories (the app's health and counts read these, not the repos).
+        History.observe(SnapshotObservation(planID: dd.id, repoKey: dd.repo.key, at: now.addingTimeInterval(-3 * hour + 20),
+                                            count: 17, newest: now.addingTimeInterval(-3 * hour)))
+        History.observe(SnapshotObservation(planID: p.id, repoKey: p.repo.key, at: now.addingTimeInterval(-7 * min + 200),
+                                            count: 48, newest: now.addingTimeInterval(-7 * min + 190)))
 
         // demo-scheduled: enabled, never run -> the blue "Scheduled" card with its next run time (no history rows).
 

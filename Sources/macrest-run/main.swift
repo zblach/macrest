@@ -12,10 +12,21 @@ if args.count >= 3, args[1] == "seed-demo" {  // UI fixture: macrest-run seed-de
     print("Seeded demo data in \(args[2]). Run the app with MACREST_HOME=\(args[2])")
     exit(0)
 }
-if args.count >= 3, args[1] == "preflight" {  // the preamble without restic: macrest-run preflight <plan>
-    let id = args[2]
+if args.count >= 2, args[1] == "restic" {  // the app's restic, secrets resolved here: macrest-run restic <args…>
+    ResticBroker.exec(args: Array(args.dropFirst(2)))
+}
+if args.count >= 4, args[1] == "secret" {  // macrest's own Keychain slots: macrest-run secret set|delete <account>
+    exit(SecretSlots.main(Array(args.dropFirst(2))))
+}
+if args.count >= 3, args[1] == "preflight" {  // the preamble without restic: macrest-run preflight <plan>|-
+    // "-": the plan comes from the editor (MACREST_PLAN_JSON), saved or not, so its test runs with the runner's
+    // own access (Full Disk Access for the sources, Keychain for the secrets).
+    let edited = args[2] == "-" ? ProcessInfo.processInfo.environment["MACREST_PLAN_JSON"]
+        .flatMap { try? JSONDecoder().decode(Plan.self, from: Data($0.utf8)) } : nil
+    if args[2] == "-" && edited == nil { print("Invalid: no plan given"); exit(2) }
+    let id = edited?.id ?? args[2]
     Task { @MainActor in
-        exit(await BackupRunner.preflight(planID: id) { print($0); fflush(stdout) })
+        exit(await BackupRunner.preflight(planID: id, edited: edited) { print($0); fflush(stdout) })
     }
     dispatchMain()
 }

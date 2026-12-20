@@ -131,7 +131,7 @@ events, not edits to the intent.
 
 | Phase | Work | If it fails | Today |
 |---|---|---|---|
-| **preamble** | take the per-plan lock; validate the plan (exists, destination set, paths set, not restore-only, restic found); setup command; preflight checks (path mounted, endpoint reachable, repo + secret valid, sources readable); preconditions (suspended, AC power, metered network, time window) | invalid config: `failed`. A failed setup or preflight check: **couldn't start** with its reason (DECISIONS 23). A deliberate reason (suspended, precondition, overlap): `skipped`. No snapshot attempted. | ✅ validate + lock, setup/teardown, preflight checks, couldn't start; 🟡 suspension, AC power, metered network, time window |
+| **preamble** | take the per-plan lock; validate the plan (exists, destination set, paths set, not restore-only, restic found); repository setup command (shared: first user runs it, last user tears down); preflight checks (path mounted, endpoint reachable, repo + secret valid, sources readable); preconditions (suspended, AC power, metered network, time window) | invalid config: `failed`. A failed setup or preflight check: **couldn't start** with its reason (DECISIONS 23). A deliberate reason (suspended, precondition, overlap): `skipped`. No snapshot attempted. | ✅ validate + lock, setup/teardown, preflight checks, couldn't start; 🟡 suspension, AC power, metered network, time window |
 | **execution** | `restic backup --json …`, progress parsing. Exit 3 ("some files unreadable") counts as success with a warning. | `failed` | ✅ |
 | **postamble** | `forget --prune` per retention (scoped to `--tag plan:<id>`); optional post-backup check; notification | the attempt stays `succeeded`; the failure is a **warning**. A failed check also flags repository health. | ✅ forget/prune (noted in the message); 🟡 warnings as data, check |
 
@@ -297,7 +297,7 @@ scheduled / running / complete / failed / cancelled / overdue / paused.
 | `reconcile()` incl. `launchctl print` diagnosis | 🟡 |
 | Backoff, classification, signature dedupe | 🟡 |
 | Suspension | 🟡 |
-| `preflight`, setup/teardown hooks, couldn't start | ✅ |
+| `preflight`, setup/teardown hooks (repository-owned, reference-counted across plans), couldn't start | ✅ |
 | Preconditions (mount, AC power, Low Power Mode, metered network, time window), `startOnMount` | ⬜ |
 | Pre-start countdown toast (Run now / Postpone / Skip) | ⬜ |
 | Native sleep assertion replacing `caffeinate`, separate prune cadence, repository `check` health | ⬜ |
