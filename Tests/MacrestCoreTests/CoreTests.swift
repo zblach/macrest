@@ -39,22 +39,22 @@ struct CoreTests {
         #expect(Schedule().isValid)
     }
 
-    @Test func launchAgentPlist() throws {
-        let p = Plan(id: "docs", repo: Repo(uri: "/r"), paths: ["/tmp"], schedule: Schedule(kind: .daily, hour: 1, minute: 5))
-        let d = LaunchAgent.plist(for: p, runnerPath: "/Applications/macrest.app/Contents/MacOS/macrest-run")
-        #expect(d["Label"] as? String == "io.github.zblach.macrest.plan.docs")
-        #expect(d["ProgramArguments"] as? [String]
-                == ["/Applications/macrest.app/Contents/MacOS/macrest-run", "run", "docs"])
-        #expect((d["StartCalendarInterval"] as? [[String: Int]])?.first?["Hour"] == 1)
-        #expect(d["StartInterval"] == nil)
-        _ = try PropertyListSerialization.data(fromPropertyList: d, format: .xml, options: 0)
+    @Test func bundledAgentPlist() throws {
+        // The one background item shipped in the app (DECISIONS 20): runs the tick every minute.
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources/LaunchAgents/io.github.zblach.macrest.tick.plist")
+        let d = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any])
+        #expect(d["Label"] as? String == Scheduler.agentLabel)
+        #expect(d["BundleProgram"] as? String == "Contents/MacOS/macrest-run")
+        #expect(d["ProgramArguments"] as? [String] == ["macrest-run", "tick"])
+        #expect(d["StartInterval"] as? Int == 60)
+        #expect(d["AbandonProcessGroup"] as? Bool == true)
     }
 
     @Test func idValidation() {
-        #expect(LaunchAgent.isValidID("home-docs_2"))
-        #expect(!LaunchAgent.isValidID("bad id"))
-        #expect(!LaunchAgent.isValidID("a/b"))
-        #expect(!LaunchAgent.isValidID(""))
+        #expect(Plan.isValidID("home-docs_2"))
+        #expect(!Plan.isValidID("bad id"))
+        #expect(!Plan.isValidID("a/b"))
+        #expect(!Plan.isValidID(""))
     }
 
     @Test func retentionArgs() {

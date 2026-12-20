@@ -214,3 +214,93 @@ public enum SecretSlots {
         }
     }
 }
+
+/// Removes secrets from anything macrest writes or prints: events and run logs, live run files, error messages, hook
+/// output, and the CLI (DECISIONS 24, amended). By value, not only by name: macrest-run knows every value it resolved
+/// for the run (the password, each credential and extra variable, a password file's contents), and each occurrence,
+/// raw, URL-encoded or JSON-escaped, becomes «redacted:NAME». Userinfo in URLs and `NAME=value` for known credential
+/// variables are removed by pattern, so text written before the secrets were read (setup output) is covered too.
+public struct Scrubber: Sendable {
+    public private(set) var secrets: [(name: String, value: String)] = []
+    public init(_ secrets: [(name: String, value: String)] = []) {
+        self.secrets = secrets.filter { Self.worthRedacting(name: $0.name, value: $0.value) }
+            .sorted { $0.value.count > $1.value.count }  // longest first, so a secret containing another goes whole
+    }
+
+    /// Set by macrest-run once a run has read its secrets; used by every writer in the process.
+    nonisolated(unsafe) public static var current = Scrubber()
+
+    /// Variables that hold credentials in restic's backends.
+    public static let credentialNames = ["RESTIC_PASSWORD", "RESTIC_REST_USERNAME", "RESTIC_REST_PASSWORD",
+        "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "B2_ACCOUNT_ID", "B2_ACCOUNT_KEY",
+        "AZURE_ACCOUNT_NAME", "AZURE_ACCOUNT_KEY", "AZURE_ACCOUNT_SAS", "GOOGLE_ACCESS_TOKEN", "OS_PASSWORD",
+        "OS_APPLICATION_CREDENTIAL_SECRET", "ST_KEY"]
+
+    /// Short values that aren't credentials ("auto", "64") would wreck every log if redacted; credential-named ones
+    /// are redacted from 4 characters, anything else from 8.
+    static func worthRedacting(name: String, value: String) -> Bool {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let credentialish = credentialNames.contains(name) || ["KEY", "SECRET", "PASSWORD", "TOKEN", "PASS"].contains { name.uppercased().contains($0) }
+        return v.count >= (credentialish ? 4 : 8)
+    }
+
+    /// From the environment ResticEnv made for a repository: the password, its kind's credentials and every extra
+    /// variable (all of them come from a secret source), plus a password file's contents when it can be read.
+    public static func from(env: [String: String], repo: Repo) -> Scrubber {
+        var s: [(String, String)] = []
+        if let p = env["RESTIC_PASSWORD"] { s.append(("RESTIC_PASSWORD", p)) }
+        if let f = env["RESTIC_PASSWORD_FILE"], let c = try? String(contentsOfFile: f, encoding: .utf8) {
+            s.append(("RESTIC_PASSWORD", c.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        for k in repo.env.keys { if let v = env[k] { s.append((k, v)) } }
+        for k in credentialNames where env[k] != nil && !s.contains(where: { $0.0 == k }) { s.append((k, env[k]!)) }
+        return Scrubber(s.map { (name: $0.0, value: $0.1) })
+    }
+
+    public func scrub(_ text: String) -> String {
+        var t = text
+        for (name, value) in secrets {
+            let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            var forms = [v]
+            if let enc = v.addingPercentEncoding(withAllowedCharacters: .alphanumerics), enc != v { forms.append(enc) }
+            if let enc = v.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed), enc != v { forms.append(enc) }
+            if let j = try? JSONEncoder().encode(v), let js = String(data: j, encoding: .utf8) {
+                let inner = String(js.dropFirst().dropLast())
+                if inner != v { forms.append(inner) }
+            }
+            for f in forms where !f.isEmpty { t = t.replacingOccurrences(of: f, with: "«redacted:\(name)»") }
+        }
+        return Self.scrubPatterns(t)
+    }
+
+    /// A JSON document with every string in it scrubbed, keys and structure untouched (text patterns run on the
+    /// strings, never across JSON syntax). Not JSON: scrubbed as text.
+    public func scrubJSON(_ text: String) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed]) else { return scrub(text) }
+        func walk(_ v: Any) -> Any {
+            switch v {
+            case let s as String: return scrub(s)
+            case let a as [Any]: return a.map(walk)
+            case let d as [String: Any]: return d.mapValues(walk)
+            default: return v
+            }
+        }
+        guard let out = try? JSONSerialization.data(withJSONObject: walk(obj), options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
+        else { return scrub(text) }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Userinfo in URLs (`rest:https://user:pass@host`, `s3:https://KEY:SECRET@…`) and `NAME=value` for credential
+    /// variables.
+    public static func scrubPatterns(_ text: String) -> String {
+        var t = text
+        if let re = try? NSRegularExpression(pattern: #"([A-Za-z][A-Za-z0-9+.\-]*://)[^\s/@"'<>]+@"#) {
+            t = re.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: "$1«redacted»@")
+        }
+        let names = credentialNames.joined(separator: "|")
+        if let re = try? NSRegularExpression(pattern: #"\b("# + names + #")=("[^"]*"|\S+)"#) {
+            t = re.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: "$1=«redacted»")
+        }
+        return t
+    }
+}

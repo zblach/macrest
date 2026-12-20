@@ -13,6 +13,8 @@ final class ToastModel: ObservableObject {
     var onCancel: (() -> Void)?
     /// Hides the toast; the backup keeps running (the app shows its progress).
     var onDismiss: (() -> Void)?
+    /// Opens the macrest app (the full progress card, with Stop).
+    var onOpen: (() -> Void)?
 }
 
 struct ToastView: View {
@@ -62,25 +64,21 @@ struct ToastView: View {
             }
             // Fixed-width panel: without this the content is centred and the slack splits into gaps on both sides.
             Spacer(minLength: 0)
-            // ⓧ only hides the toast (it reads as "close"); stopping is its own, labelled button.
-            VStack(alignment: .trailing, spacing: 6) {
-                Button { model.onDismiss?() } label: {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 15))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Hide; the backup keeps running")
-                .accessibilityLabel("Hide notification")
-                if model.phase == .running && model.cancellable {
-                    Button("Stop") { model.onCancel?() }
-                        .controlSize(.small)
-                        .help("Stop this backup")
-                }
+            // ⓧ only hides the toast; the backup keeps running. Stopping is in the app and the menu bar
+            // ("Stop Backup"); clicking the toast opens the app on this backup.
+            Button { model.onDismiss?() } label: {
+                Image(systemName: "xmark.circle.fill").font(.system(size: 15))
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Hide; the backup keeps running")
+            .accessibilityLabel("Hide notification")
         }
         .padding(.horizontal, 14)
         .frame(width: 380, height: 88)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture { model.onOpen?() }
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.14)))
     }
 }
@@ -133,7 +131,14 @@ final class ToastController {
 
     func dismiss() { hide() }
 
-    init() { model.onDismiss = { [weak self] in self?.hide() } }
+    init() {
+        model.onDismiss = { [weak self] in self?.hide() }
+        model.onOpen = {
+            if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Identity.bundleID) {
+                NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+            }
+        }
+    }
 
     // MARK: panel
 
@@ -150,6 +155,11 @@ final class ToastController {
             let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.contentView = host
+            // Demo data only (MACREST_HOME set): MACREST_APPEARANCE=light|dark, for screenshots, like the app.
+            let env = ProcessInfo.processInfo.environment
+            if !(env["MACREST_HOME"] ?? "").isEmpty, let a = env["MACREST_APPEARANCE"] {
+                p.appearance = NSAppearance(named: a == "dark" ? .darkAqua : .aqua)
+            }
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = true

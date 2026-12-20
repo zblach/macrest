@@ -126,7 +126,8 @@ public struct BackupSummary: Equatable {
     public init() {}
     public var text: String {
         let f = ByteCountFormatter.string(fromByteCount: dataAdded, countStyle: .file)
-        return "\(f) added · \(filesNew) new, \(filesChanged) changed" + (incomplete ? " · some files unreadable" : "")
+        let nf = { (n: Int) in NumberFormatter.localizedString(from: NSNumber(value: n), number: .decimal) }
+        return "\(f) added · \(nf(filesNew)) new, \(nf(filesChanged)) changed"
     }
 }
 
@@ -213,6 +214,32 @@ public struct Restic {
         return Restic(binary: binary, env: env)
     }
 
+    /// `restic version` of a binary ("0.20.0"), asked once per binary per process.
+    nonisolated(unsafe) private static var versions: [String: String] = [:]
+    private static let versionsLock = NSLock()
+    public static func version(of binary: URL) -> String? {
+        versionsLock.lock(); defer { versionsLock.unlock() }
+        if let v = versions[binary.path] { return v }
+        let p = Process()
+        p.executableURL = binary
+        p.arguments = ["version"]
+        let out = Pipe()
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        // "restic 0.20.0 compiled with go1.25 on darwin/arm64"
+        let words = String(decoding: data, as: UTF8.self).split(separator: " ")
+        guard words.count >= 2, words[0] == "restic" else { return nil }
+        versions[binary.path] = String(words[1])
+        return String(words[1])
+    }
+    /// "0.20.0 (/opt/homebrew/bin/restic)" for the restic a config would use, or nil if there is none.
+    public static func describe(override: String?) -> String? {
+        guard let b = locate(override: override) else { return nil }
+        return "\(version(of: b) ?? "unknown version") (\(b.path))"
+    }
+
     public static func locate(override: String? = nil) -> URL? {
         var c: [String] = []
         if let o = override, !o.isEmpty { c.append(o) }
@@ -292,6 +319,9 @@ public struct Restic {
         } catch { return .failed(error.localizedDescription) }
     }
 
+    /// Removes stale locks only (left by a restic that was killed); live locks are untouched.
+    public func unlockStale(repo: Repo, job: ResticJob? = nil) async throws { try await collect(["unlock"], repo: repo, job: job) }
+
     public func initRepo(repo: Repo, stored: StoredSecrets? = nil) async throws { try await collect(["init"], repo: repo, stored: stored) }
     public func check(repo: Repo, stored: StoredSecrets? = nil, job: ResticJob? = nil) async throws { try await collect(["check", "--retry-lock", "10m"], repo: repo, stored: stored, job: job) }
 
@@ -354,6 +384,7 @@ public struct Restic {
         for t in plan.extraTags { a += ["--tag", t] }
         for e in plan.excludes { a += ["--exclude", e] }
         for f in plan.excludeFiles { a += ["--exclude-file", (f as NSString).expandingTildeInPath] }
+        if let preset = ExcludePreset.file(for: plan) { a += ["--exclude-file", preset] }
         if plan.excludeCaches { a.append("--exclude-caches") }
         if plan.oneFileSystem { a.append("--one-file-system") }
         a += plan.paths

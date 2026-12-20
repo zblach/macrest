@@ -8,7 +8,13 @@ import MacrestCore
 final class NotificationResponder: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
-        if let p = Notifier.promptAnswer(response) { PreStartPrompt.reply(token: p.token, p.answer) }
+        if let p = Notifier.promptAnswer(response) { DispatchQueue.main.async { PreStartPrompt.record(token: p.token, p.answer) } }
+        else if let plan = Notifier.plan(of: response) {
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                NotificationCenter.default.post(name: Notifier.openPlan, object: plan)
+            }
+        }
         done()
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
@@ -65,6 +71,19 @@ struct MacrestApp: App {
             Image(systemName: menuSymbol)
         }
         Settings { SettingsView().environmentObject(app) }
+            .commands {
+                CommandGroup(replacing: .appInfo) {
+                    Button("About macrest") {
+                        // Version, build and the commit it came from (with -dirty for a local build).
+                        NSApp.orderFrontStandardAboutPanel(options: [
+                            .applicationVersion: "\(BuildInfo.version) (build \(BuildInfo.build))",
+                            .credits: NSAttributedString(string: "Commit \(BuildInfo.commit)\nA native macOS front end for restic. BSD-2-Clause.",
+                                                         attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]),
+                        ])
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                }
+            }
     }
 }
 
@@ -95,7 +114,7 @@ struct MenuContent: View {
                 } else {
                     Text("Backing up “\(s.planID)”…")
                 }
-                Button("Stop “\(s.planID)”") { app.stop(planID: s.planID) }
+                Button("Stop Backup “\(s.planID)”") { app.stop(planID: s.planID) }
             }
         }
         if let a = app.run.active {

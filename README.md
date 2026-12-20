@@ -1,70 +1,97 @@
 # macrest
 
-A native macOS take on [Backrest](https://github.com/garethgeorge/backrest): a Time Machine–style layer over
-[`restic`](https://restic.net). No server, no web UI. Backups run headless on a schedule; the app is an occasional
-place to check on them, browse snapshots and restore.
+A native macOS front end for [restic](https://restic.net). Backups run on a schedule in the background; the app is
+where you set them up, check on them, browse snapshots and restore. Inspired by
+[Backrest](https://github.com/garethgeorge/backrest), but not a fork: no server, no web UI, no shared code.
 
-> Status: early. The core (schedules, runner, history, snapshot browser, restore) works; the run lifecycle is being
-> reworked. See [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) for what is built and what is designed.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/macrest-dark.png">
+  <img alt="macrest's main window: backups and repositories in the sidebar, one backup's status and details" src="docs/images/macrest-light.png" width="720">
+</picture>
 
-## How it works
+> **0.1.0: run it alongside your existing backup, not instead of it.** It backs up and restores real data, but it is
+> new. Keep whatever you use today until macrest has earned your trust.
 
-Backups never depend on the UI.
+## What it does
 
-- **launchd owns the clock.** One LaunchAgent per plan (`~/Library/LaunchAgents/io.github.zblach.macrest.plan.<id>.plist`,
-  `StartCalendarInterval` / `StartInterval`). A calendar job missed during sleep runs once on wake.
-- **`macrest-run run <plan>`** (inside `macrest.app/Contents/MacOS/`) is what launchd runs. It takes a per-plan `flock`,
-  runs restic, prunes per retention, records the result and shows a Time Machine–style toast (no Dock icon, no window).
-- **`macrest.app`** is the management and status layer: plan editor, snapshot browser, restore, run history with logs,
-  per-plan status, menu-bar status. "Back Up Now" is `launchctl kickstart`; Stop is SIGTERM to the runner. Closing or
-  crashing the app never affects a backup.
-- **No polling.** `history.sqlite` (run history and logs, WAL; writers post a distributed notification),
-  `run/<plan>.json` (live progress, atomically replaced, watched with kqueue) and `run/<plan>.lock`. Freshness uses
-  one-shot deadline timers and wake notifications.
-- **One plan, one repository.** A plan holds what to back up, the destination, how secrets are found, the schedule and
-  retention. To back up to two destinations, make two plans. "Restore only" is a plan that keeps a destination but never
-  runs (open an old repository, or stop backing up and keep it restorable).
-- **Secrets stay out of macrest's environment.** A secret comes from: typed into macrest (its own Keychain item), an existing
-  Keychain item (read via `security`), a command (e.g. `op read …`, `pass`, `vault`), or a file. Referenced passwords are
-  given to restic via `RESTIC_PASSWORD_COMMAND` / `RESTIC_PASSWORD_FILE`. Cloud credentials (`B2_ACCOUNT_ID` …) use the same sources.
-- **Overdue comes from the repository.** A plan is overdue when no snapshot from this machine carrying the plan's tags is
-  newer than its window, whoever made the snapshot. Evaluated on launch, after a run and on wake.
-- **restic does the rest:** backends, encryption, dedup, locking (`--retry-lock 10m`), retention, restore.
+- **Repositories and backups.** A *repository* is a restic repository: where snapshots go, its password and
+  credentials, and optional setup/teardown commands. A *backup* (plan) is what to back up, when, and what to keep,
+  into one repository. Several backups can share a repository.
+- **Scheduling.** One background item runs every minute and starts what is due, whether or not the app is open. It
+  appears in System Settings › General › Login Items; switch it off there and macrest shows that scheduling is off.
+  Missed while the Mac slept? One run on wake, not a pile of them.
+- **Preflight.** Before restic starts, macrest checks the destination, the server, the password and that the sources
+  are readable. A failed check means the backup *couldn't start*, with the reason, instead of failing halfway.
+  Setup and teardown commands (for example, mounting a ZFS pool or a network share) run around it, once per
+  repository even when several backups use it.
+- **Privacy grants.** Backing up your home folder (or anything above it) needs Full Disk Access for `macrest-run`.
+  A single protected folder (Documents, Desktop, Downloads, iCloud Drive, an external disk) needs only macOS's one-time
+  prompt, which macrest shows during Test, never in the middle of a scheduled backup.
+- **Progress you can read.** What restic is doing (scanning, checking unchanged files, uploading), how much is new,
+  and an estimate from the previous runs and the FSEvents journal.
+- **Failures that fix themselves stay quiet.** A backup that worked but couldn't clean up shows a heads-up and retries
+  on its own; a plan that keeps failing halts and resumes when its checks pass again.
+- **Secrets stay in macrest-run.** Passwords and keys come from the Keychain, 1Password (`op read`), `pass`, a file,
+  or a value you typed (kept in macrest's own Keychain item). Only `macrest-run` reads them, once per run, and every
+  log and event is scrubbed of them before it is written.
 
-Data lives in `~/Library/Application Support/macrest/` (`config.json`, `history.sqlite`, `run/`, `logs/<plan>.log` for launchd stderr).
+## History, and reading it yourself
 
-## Build
+Everything that happens is appended to a write-once log (`~/Library/Application Support/macrest/history.sqlite`):
+runs, their logs, what each repository showed, cleanup, privacy checks. Status is computed from it; nothing is
+overwritten. You can open the file read-only to have a look, but don't build on it: the schema may change.
 
-Requires Xcode (SwiftUI macros), macOS 14+, restic 0.16+ (Homebrew's is found automatically; one can also be bundled).
-
-```
-swift build                   # all targets
-swift run selfcheck           # framework-free checks, incl. an end-to-end run against a fake restic
-scripts/build-app.sh          # -> build/macrest.app (ad-hoc signed)
-cp -R build/macrest.app /Applications/ && open /Applications/macrest.app
-```
-
-Launch the app once to install the schedules. To back up protected folders, grant Full Disk Access to
-`/Applications/macrest.app/Contents/MacOS/macrest-run`; ad-hoc re-signing resets the grant.
-
-## Try it without touching real backups
+Build on the CLI instead, which is versioned (see [`docs/CLI.md`](docs/CLI.md)):
 
 ```
-scripts/dev-demo.sh           # build, test, install, seed demo data, launch against it
+/Applications/macrest.app/Contents/MacOS/macrest-run status          # what the app shows, as text
+/Applications/macrest.app/Contents/MacOS/macrest-run status --json   # the same, as JSON
+/Applications/macrest.app/Contents/MacOS/macrest-run events --follow # the log, one JSON object per line
 ```
 
-This seeds a fake world (`demo-*` plans with healthy, failed, flaky, scheduled, running and restore-only states, plus
-real local restic repositories with back-dated snapshots) in `/tmp/macrest-demo`. The app is launched with
-`MACREST_HOME` set, which makes it skip launchd entirely, so demo plans can never replace or remove a real schedule.
-Needs `restic` on your PATH for the snapshot data; without it the plans still show, with errors on the Snapshots tab.
+## Install
+
+1. Install restic: `brew install restic`.
+2. Download `macrest-<version>.dmg` from [GitHub Releases](../../releases), open it, and drag macrest to Applications.
+3. Open macrest. It is signed with a self-signed certificate and not notarised, so the first time macOS refuses:
+   open System Settings › Privacy & Security, find "macrest was blocked", and choose **Open Anyway**.
+4. To back up your home folder, add `macrest-run` to Full Disk Access when macrest asks (it shows you where).
+
+Each release image comes with a build provenance attestation. To check that a download was built by this
+repository's release workflow from the tagged commit:
+
+```
+gh attestation verify macrest-0.1.0.dmg -R <owner>/macrest
+```
+
+`SHA256SUMS` is attached to each release as well. **About macrest** shows the version, build and commit.
+
+Requirements: macOS 14 or later on Apple silicon (release builds are arm64), restic 0.16 or later.
+
+## Build from source
+
+macrest builds with Xcode's Swift toolchain. The maintainer builds in a throwaway macOS VM
+([tart](https://tart.run), Cirrus Labs' Xcode image) rather than on the host; any Mac with Xcode works.
+
+```
+swift build                       # all targets
+swift run selfcheck               # ~300 checks, incl. end-to-end runs against a fake restic
+swift test
+scripts/build-app.sh              # -> build/macrest.app, stamped with the commit
+scripts/make-dmg.sh               # -> build/macrest-<version>.dmg (refuses a build with uncommitted changes)
+scripts/dev-demo.sh               # install and open the app against demo data in /tmp; real schedules untouched
+scripts/screenshots.sh            # the demo app in light and dark
+```
+
+`scripts/make-signing-identity.sh` creates a local self-signed code-signing identity, so rebuilt binaries keep their
+privacy grants. Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
 ## Docs
 
-- [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md): the run state machine, events, phases, warnings, retries, reconcile, what the UI shows, and implementation status.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, what was rejected and why, and open items. Append, don't rewrite.
+- [`docs/CLI.md`](docs/CLI.md): `status`, `events` and the other commands.
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): design decisions, what was rejected and why, and what is still open.
+- [`docs/LIFECYCLE.md`](docs/LIFECYCLE.md): the run lifecycle, from schedule to outcome.
 
-## Not yet
+## Licence
 
-Hooks, retries with failure classification, preconditions (mount, AC power, network), a pre-start countdown toast,
-a native sleep assertion (today `caffeinate`), other notifiers, importing a Backrest config. Distribution needs Developer ID
-signing and notarisation, a bundled pinned restic, and a licence (Backrest is GPLv3; no code was copied).
+BSD 2-Clause, like restic. See [`LICENSE`](LICENSE).

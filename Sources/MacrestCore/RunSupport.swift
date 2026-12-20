@@ -50,7 +50,8 @@ public enum RunFiles {
     public static func write(_ s: RunStatus) {
         var s = s
         s.updatedAt = Date()
-        guard let d = try? encoder.encode(s) else { return }
+        guard let raw = try? encoder.encode(s) else { return }
+        let d = Data(Scrubber.current.scrubJSON(String(decoding: raw, as: UTF8.self)).utf8)
         let url = AppPaths.status(s.planID)
         let tmp = url.appendingPathExtension("tmp")
         guard (try? d.write(to: tmp)) != nil else { return }

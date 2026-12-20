@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 DEMO="${DEMO:-/tmp/macrest-demo}"
 APP=/Applications/macrest.app
-OUT="${1:-build/screenshots}"
+OUT="${OUT:-build/screenshots}"
 mkdir -p "$OUT"
 
 # Compile the window locator once.
@@ -26,6 +26,8 @@ shoot() { # appearance target
     repo-*-options) t=${target#repo-}; env+=(--env "MACREST_EDIT_REPO=${t%-options}" --env MACREST_OPTIONS=1) ;;
     repo-*)       env+=(--env "MACREST_EDIT_REPO=${target#repo-}") ;;                                     # new: repo-new
     repodetail-*) env+=(--env "MACREST_SELECT=repo:${target#repodetail-}") ;;
+    ask-*)        env+=(--env "MACREST_ASK=${target#ask-}") ;;                                           # privacy sheet
+    readme-*)     env+=(--env "MACREST_SELECT=${target#readme-}" --env MACREST_CLEAN=1) ;;              # no demo banner
     *)            env+=(--env "MACREST_SELECT=$target") ;;
   esac
   pkill -x macrest || true
@@ -35,12 +37,14 @@ shoot() { # appearance target
   [[ $target == *-test ]] && sleep 6   # let Test Connection finish
   # Window captures only: nothing else on screen (dialogs, banners, other apps) can leak into a shot.
   # The colour key (a popover) and the editor (a sheet) are their own windows.
-  local which=id; [[ $target == legend || $target == edit-* || $target == repo-* ]] && which=popover
+  local which=id; [[ $target == legend || $target == edit-* || $target == repo-* || $target == ask-* ]] && which=popover
   screencapture -x -o -l"$("$WINDOWS" "$which" macrest)" "$OUT/$mode-$target.png"
   echo "$OUT/$mode-$target.png"
 }
 
+ONLY=("$@")   # e.g. scripts/screenshots.sh ask-folders ask-fda: just these targets
 for mode in light dark; do
+  if (( ${#ONLY[@]} )); then for t in "${ONLY[@]}"; do shoot "$mode" "$t"; done; continue; fi
   for t in $PLANS activity legend repodetail-demo-archive repodetail-demo-b2 edit-demo-pool edit-demo-notes-test edit-demo-pool-test repo-new repo-demo-b2 repo-demo-b2-options repo-demo-pool repo-demo-notes-test repo-demo-fresh-test repo-demo-nas-test; do
     shoot "$mode" "$t"
   done

@@ -36,6 +36,7 @@ struct ContentView: View {
                         .tag(Selection.plan(p.id))
                         .contextMenu {
                             Button("Edit…") { editing = p }
+                            if app.cleanup[p.id] != nil { Button("Clean Up Now") { app.cleanUpNow(p.repo) } }
                             Divider()
                             Button("Delete Backup…", role: .destructive) { deletingPlan = p }
                         }
@@ -120,7 +121,14 @@ struct ContentView: View {
             if selection == nil { selection = DemoLaunch.selection }
             if editing == nil, let id = DemoLaunch.editPlan { editing = app.config.plans.first { $0.id == id } }
             if editingRepo == nil, let r = DemoLaunch.editRepo { editingRepo = r == "new" ? Repo() : app.config.repository(r) }
+            if let d = DemoLaunch.ask, let p = app.config.plans.first, let a = Privacy.ask(d, plan: p.id) {
+                app.privacyAsk = AppState.PrivacyAsk(plan: p, ask: a, then: .test)
+            }
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notifier.openPlan)) { n in
+            if let id = n.object as? String, app.config.plans.contains(where: { $0.id == id }) { selection = .plan(id) }
+        }
+        .sheet(item: $app.privacyAsk) { PrivacyAskSheet(request: $0).environmentObject(app) }
         .alert("macrest", isPresented: Binding(get: { app.alert != nil }, set: { if !$0 { app.alert = nil } })) {
             Button("OK") {}
         } message: { Text(app.alert ?? "") }
@@ -130,7 +138,19 @@ struct ContentView: View {
         if app.resticMissing {
             Banner(text: "restic not found. Run `brew install restic`, or set its path in Settings.", color: .orange)
         }
-        ForEach(app.syncErrors, id: \.self) { Banner(text: $0, color: .red) }
+        // README shots of demo data leave out the "demo data" banner (MACREST_CLEAN=1).
+        ForEach(DemoLaunch.clean ? [] : app.syncErrors, id: \.self) { Banner(text: $0, color: .red) }
+        if app.syncErrors.isEmpty, case .off(let why) = app.scheduler {
+            // The switch is the user's (System Settings › Login Items): say so, and offer the way back.
+            HStack {
+                Text("Scheduled backups are off: \(why). Back Up Now still works.").font(.callout)
+                Spacer()
+                Button(why == "not set up" ? "Turn On Scheduled Backups" : "Open Login Items") {
+                    if why == "not set up" { app.turnOnScheduling() } else { app.openLoginItems() }
+                }.controlSize(.small)
+            }
+            .padding(8).background(Color.orange.opacity(0.18))
+        }
     }
 
     @ViewBuilder private var detail: some View {
@@ -386,6 +406,8 @@ struct RepositoryView: View {
             ToolbarItemGroup {
                 Button("Check", systemImage: "checkmark.shield") { app.runCheck(browsing) }
                     .help("Check the repository for errors (restic check)")
+                Button("Clean Up Now", systemImage: "sparkles") { app.cleanUpNow(repo) }
+                    .help("Run the retention cleanup (forget/prune) now, for backups whose cleanup is pending")
                 Button("Edit", systemImage: "pencil", action: edit).help("Edit this repository")
                 Button("Delete", systemImage: "trash", role: .destructive, action: delete).help("Remove this repository from macrest")
             }
@@ -513,6 +535,16 @@ enum DemoLaunch {
         return .plan(s)
     }
     static var showLegend: Bool { demo && env["MACREST_LEGEND"] == "1" }
+    static var clean: Bool { demo && env["MACREST_CLEAN"] == "1" }
+    /// MACREST_ASK=folders|fda opens the up-front privacy sheet (for the first plan) as if it needed that grant.
+    static var ask: Privacy.Decision? {
+        guard demo else { return nil }
+        switch env["MACREST_ASK"] {
+        case "folders": return .needsFolders(["Documents"])
+        case "fda": return .needsFullDiskAccess
+        default: return nil
+        }
+    }
     /// MACREST_EDIT=<plan id> opens its editor; MACREST_EDIT_TEST=1 also presses Test Connection.
     static var editPlan: String? { demo ? env["MACREST_EDIT"].flatMap { $0.isEmpty ? nil : $0 } : nil }
     static var autoTest: Bool { demo && env["MACREST_EDIT_TEST"] == "1" }
@@ -544,6 +576,15 @@ struct StatusCard: View {
         app.nextRun(for: plan).map { "Next run " + $0.formatted(date: .abbreviated, time: .shortened) }
     }
 
+    /// Orange second line: what didn't finish after a successful backup (full text on hover).
+    private var warningLine: String? {
+        switch app.health(of: plan) {
+        case .okWithWarnings(_, _, let w): return w.joined(separator: " · ")
+        case .cleanupStuck(_, let reason): return "Cleanup keeps failing" + (reason.isEmpty ? "" : ": " + reason) + " · the repository keeps growing"
+        default: return nil
+        }
+    }
+
     private var content: (title: String, detail: String, symbol: String, color: Color) {
         let rel = RelativeDateTimeFormatter()
         switch app.health(of: plan) {
@@ -557,8 +598,15 @@ struct StatusCard: View {
                     "arrow.triangle.2.circlepath", Tone.busy.color)
         case .stopping:
             return ("Stopping…", "Waiting for restic to exit", "stop.circle", Tone.busy.color)
+        case .okWithWarnings(let d, let summary, _):
+            return ("Backed up", [rel.localizedString(for: d, relativeTo: Date()), summary, next].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                    Tone.headsUp.symbol, Tone.headsUp.color)
+        case .cleanupStuck(let since, _):
+            return ("Retention hasn’t run since " + since.formatted(date: .abbreviated, time: .shortened),
+                    [RunMessage.split(lastSuccess?.message ?? "").summary, next].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                    Tone.needsYou.symbol, Tone.needsYou.color)
         case .ok(let d):
-            let msg = lastSuccess?.message ?? ""
+            let msg = RunMessage.split(lastSuccess?.message ?? "").summary
             return ("Complete", [rel.localizedString(for: d, relativeTo: Date()), msg, next].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
                     Tone.ok.symbol, Tone.ok.color)
         case .failed(let d, let msg):
@@ -590,7 +638,11 @@ struct StatusCard: View {
             StatusSymbol(name: c.symbol, spinning: app.health(of: plan).spins).font(.system(size: 26)).foregroundStyle(c.color)
             VStack(alignment: .leading, spacing: 4) {
                 Text(c.title).font(.headline)
-                Text(c.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(4)
+                Text(c.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(app.liveProgress(plan) == nil ? 1 : 4)
+                    .truncationMode(.tail).help(c.detail)
+                if let w = warningLine {
+                    Text(w).font(.callout).foregroundStyle(.orange).lineLimit(1).truncationMode(.tail).help(w).textSelection(.enabled)
+                }
                 if let p = app.liveProgress(plan), app.live[plan.id]?.step == nil {
                     if let f = ProgressText.fraction(p) { ProgressView(value: f) } else { ProgressView().progressViewStyle(.linear) }
                     if let file = p.currentFile {
@@ -636,7 +688,8 @@ struct RunRow: View {
 
     private var icon: (String, Color) {
         switch r.status {
-        case .success: return (Tone.ok.symbol, Tone.ok.color)
+        case .success:
+            return RunMessage.split(r.message).warnings.isEmpty ? (Tone.ok.symbol, Tone.ok.color) : (Tone.headsUp.symbol, Tone.headsUp.color)
         case .failed, .couldntStart: return (Tone.headsUp.symbol, Tone.headsUp.color)
         case .cancelled: return (Tone.cancelled.symbol, Tone.cancelled.color)
         case .skipped: return (Tone.skipped.symbol, Tone.skipped.color)
@@ -649,8 +702,13 @@ struct RunRow: View {
             StatusSymbol(name: icon.0, spinning: r.status == .running).foregroundStyle(icon.1)
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(r.kind.rawValue.capitalized) · \(r.title)").fontWeight(.medium)
-                Text(r.status == .couldntStart ? "Couldn’t start · " + r.message : r.message)
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
+                let parts = RunMessage.split(r.message)
+                Text(r.status == .couldntStart ? "Couldn’t start · " + parts.summary : parts.summary)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
+                if !parts.warnings.isEmpty {
+                    Text(parts.warnings.joined(separator: " · ")).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                        .help(parts.warnings.joined(separator: "\n")).textSelection(.enabled)
+                }
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
@@ -683,6 +741,7 @@ struct LogSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("\(record.title) · \(record.start.formatted(date: .abbreviated, time: .standard))").font(.headline)
+            if let r = record.restic { Text("restic " + r).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
             ScrollView {
                 Text(text.isEmpty ? "No log was recorded for this run." : text)
                     .font(.callout.monospaced()).textSelection(.enabled)
@@ -713,7 +772,7 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            TextField("restic binary", text: $path, prompt: Text(Restic.locate().map(\.path) ?? "not found"))
+            TextField("restic binary", text: $path, prompt: Text(Commands.bundled().resticLocation() ?? "not found"))
                 .onSubmit { app.setResticPath(path) }
             Button("Choose…") {
                 let p = NSOpenPanel()
@@ -733,5 +792,49 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .onAppear { path = app.config.resticPath ?? ""; hostName = app.identity.name }
         .frame(width: 480, height: 280)
+    }
+}
+
+/// "macOS will ask…": shown before the first Test or Back Up Now that needs a privacy grant, so the prompt comes while
+/// someone is watching, never in the middle of a scheduled transfer.
+struct PrivacyAskSheet: View {
+    @EnvironmentObject var app: AppState
+    @Environment(\.dismiss) private var dismiss
+    let request: AppState.PrivacyAsk
+    @State private var testing: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(request.ask.title, systemImage: "lock.shield").font(.headline)
+            Text(request.ask.body).fixedSize(horizontal: false, vertical: true)
+            if let t = testing { HStack { ProgressView().controlSize(.small); Text(t).foregroundStyle(.secondary) } }
+            HStack {
+                Button("Open Settings…") {
+                    NSWorkspace.shared.open(request.ask.fullDiskAccess ? Privacy.settingsURL : Privacy.filesAndFoldersURL)
+                    if request.ask.fullDiskAccess { NSWorkspace.shared.activateFileViewerSelecting([app.runnerURL]) }
+                }
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(request.ask.fullDiskAccess ? "Test" : "Continue") { proceed() }
+                    .keyboardShortcut(.defaultAction).disabled(testing != nil)
+            }
+        }
+        .padding(20).frame(width: 460)
+    }
+
+    private func proceed() {
+        if request.then == .backup && !request.ask.fullDiskAccess {
+            dismiss(); app.backupNow(request.plan, confirmed: true)  // Back Up Now is watched: its preflight asks
+            return
+        }
+        testing = "Testing…"
+        Task {
+            let problem = await app.testPlan(request.plan, step: { s in Task { @MainActor in testing = s } })
+            app.reloadHistory()
+            testing = nil
+            dismiss()
+            if let p = problem { app.alert = "“\(request.plan.id)”: \(p)" }
+            else if request.then == .backup { app.backupNow(request.plan, confirmed: true) }
+        }
     }
 }

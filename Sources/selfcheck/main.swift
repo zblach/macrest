@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 @testable import MacrestCore
 
 // Framework-free checks, so `swift run selfcheck` works without XCTest / Swift Testing macros.
@@ -46,25 +47,53 @@ check(!Schedule(kind: .monthly, day: 31).isValid, "day 31 invalid")
 check(Schedule().isValid, "default valid")
 check(Schedule(kind: .hourly).periodSeconds == 3600 && Schedule(kind: .interval, intervalHours: 6).periodSeconds == 21600 && Schedule(kind: .monthly).periodSeconds == nil, "schedule periods for overrun detection")
 
-// MARK: LaunchAgent
-let plan = Plan(id: "docs", repo: Repo(uri: "/r"), paths: ["/tmp"], schedule: Schedule(kind: .daily, hour: 1, minute: 5))
-let runner = "/Applications/macrest.app/Contents/MacOS/macrest-run"
-let pl = LaunchAgent.plist(for: plan, runnerPath: runner)
-check(pl["Label"] as? String == "io.github.zblach.macrest.plan.docs", "label")
-check(pl["ProgramArguments"] as? [String] == [runner, "run", "docs"], "launchd runs the headless runner directly")
-check((pl["StartCalendarInterval"] as? [[String: Int]])?.first?["Hour"] == 1, "calendar interval")
-check(pl["StartInterval"] == nil, "no StartInterval for calendar plans")
-check(pl["AssociatedBundleIdentifiers"] as? [String] == ["io.github.zblach.macrest"], "associated with the app")
-check((try? PropertyListSerialization.data(fromPropertyList: pl, format: .xml, options: 0)) != nil, "plist serializes")
-var off = plan; off.enabled = false
-let offPl = LaunchAgent.plist(for: off, runnerPath: runner)
-check(offPl["StartCalendarInterval"] == nil && offPl["StartInterval"] == nil, "disabled plan has no schedule")
-check(LaunchAgent.isValidID("home-docs_2"), "id ok")
-check(LaunchAgent.installProblem(bundlePath: "/Applications/macrest.app", home: "/Users/u") == nil, "/Applications is fine")
-check(LaunchAgent.installProblem(bundlePath: "/Users/u/Applications/macrest.app", home: "/Users/u") == nil, "~/Applications is fine")
-check(LaunchAgent.installProblem(bundlePath: "/private/var/folders/x/AppTranslocation/ABC/d/macrest.app", home: "/Users/u") != nil, "translocated copy refused")
-check(LaunchAgent.installProblem(bundlePath: "/Users/u/src/macrest/build/macrest.app", home: "/Users/u") != nil, "build dir refused")
-check(!LaunchAgent.isValidID("bad id") && !LaunchAgent.isValidID("a/b") && !LaunchAgent.isValidID(""), "bad ids rejected")
+// MARK: the one background item: the tick decides (DECISIONS 20)
+let plan = Plan(id: "docs", repo: Repo(uri: "/r"), paths: ["/tmp"], schedule: Schedule(kind: .daily, hour: 3, minute: 30))
+check(Scheduler.slots(plan.schedule, after: date(2026, 12, 18, 0, 0), through: date(2026, 12, 20, 12, 0), calendar: cal)
+      == [date(2026, 12, 18, 3, 30), date(2026, 12, 19, 3, 30), date(2026, 12, 20, 3, 30)], "slots between two times")
+let asleep = Scheduler.decide(plan, covered: nil, lastAttempt: date(2026, 12, 17, 4, 0), now: date(2026, 12, 20, 12, 0), calendar: cal)
+check(asleep.run == date(2026, 12, 20, 3, 30) && asleep.skipped == [date(2026, 12, 18, 3, 30), date(2026, 12, 19, 3, 30)],
+      "after sleep: one run for the latest missed slot, the rest skipped")
+check(Scheduler.decide(plan, covered: date(2026, 12, 20, 3, 30), lastAttempt: nil, now: date(2026, 12, 20, 12, 0), calendar: cal) == Scheduler.Decision(),
+      "a covered slot isn't started again")
+check(Scheduler.decide(plan, covered: nil, lastAttempt: nil, now: date(2026, 12, 20, 3, 30).addingTimeInterval(30), calendar: cal).run == date(2026, 12, 20, 3, 30)
+      && Scheduler.decide(plan, covered: nil, lastAttempt: nil, now: date(2026, 12, 20, 4, 30), calendar: cal) == Scheduler.Decision(),
+      "a new plan starts at its next slot; it doesn't catch up on the past")
+var paused = plan; paused.enabled = false
+check(Scheduler.decide(paused, covered: nil, lastAttempt: date(2026, 12, 1, 0, 0), now: date(2026, 12, 20, 12, 0), calendar: cal) == Scheduler.Decision(),
+      "a paused plan starts nothing")
+// the pre-start question, 5 minutes ahead, and what each answer does at the slot
+var asking = plan; asking.askFirst = true
+let slot330 = date(2026, 12, 20, 3, 30)
+check(Scheduler.promptDue(asking, asked: [], now: date(2026, 12, 20, 3, 26), calendar: cal) == slot330
+      && Scheduler.promptDue(asking, asked: [slot330], now: date(2026, 12, 20, 3, 27), calendar: cal) == nil
+      && Scheduler.promptDue(asking, asked: [], now: date(2026, 12, 20, 3, 20), calendar: cal) == nil
+      && Scheduler.promptDue(plan, asked: [], now: date(2026, 12, 20, 3, 26), calendar: cal) == nil,
+      "the question is asked once, 5 minutes before the slot, only for ask-first plans")
+let lastRan = date(2026, 12, 19, 3, 30)
+check(Scheduler.decide(asking, covered: lastRan, lastAttempt: nil, now: date(2026, 12, 20, 3, 30), calendar: cal).run == slot330,
+      "no answer: runs on time")
+check(Scheduler.decide(asking, covered: lastRan, lastAttempt: nil, now: date(2026, 12, 20, 3, 27), answers: [slot330: .run], calendar: cal).run == slot330,
+      "Run Now: starts at once and covers the slot")
+check(Scheduler.decide(asking, covered: lastRan, lastAttempt: nil, now: date(2026, 12, 20, 3, 30), answers: [slot330: .skip], calendar: cal)
+      == Scheduler.Decision(skippedAtPrompt: slot330), "Skip: the slot is recorded skipped")
+check(Scheduler.decide(asking, covered: lastRan, lastAttempt: nil, now: date(2026, 12, 20, 4, 0), answers: [slot330: .postpone], calendar: cal) == Scheduler.Decision()
+      && Scheduler.decide(asking, covered: lastRan, lastAttempt: nil, now: date(2026, 12, 20, 4, 31), answers: [slot330: .postpone], calendar: cal).run == slot330,
+      "Postpone: held for an hour, then runs")
+check(PreStartPrompt.parse(token: PreStartPrompt.token(planID: "a|b", slot: slot330)).map { $0.planID == "a|b" && $0.slot == slot330 } == true,
+      "the question's token carries plan and slot")
+check(Scheduler.state(.enabled) == .on && !Scheduler.state(.requiresApproval).isOn && Scheduler.state(.requiresApproval).text.contains("Login Items")
+      && Scheduler.state(.notRegistered) == .off("not set up") && !Scheduler.state(.notFound).isOn, "background item status maps to on/off with a reason")
+check(Scheduler.legacyLabels(["io.github.zblach.macrest.plan.docs.plist", "io.github.zblach.macrest.cleanup.ab12.plist",
+                              "io.github.zblach.macrest.tick.plist", "local.zblach.backup-b2.plist", "com.other.plan.x.plist",
+                              "io.github.zblach.macrest.plan.notes.plist.bak"])
+      == ["io.github.zblach.macrest.plan.docs", "io.github.zblach.macrest.cleanup.ab12"], "only our own old per-plan and cleanup agents are retired")
+check(Plan.isValidID("home-docs_2"), "id ok")
+check(Plan.installProblem(bundlePath: "/Applications/macrest.app", home: "/Users/u") == nil, "/Applications is fine")
+check(Plan.installProblem(bundlePath: "/Users/u/Applications/macrest.app", home: "/Users/u") == nil, "~/Applications is fine")
+check(Plan.installProblem(bundlePath: "/private/var/folders/x/AppTranslocation/ABC/d/macrest.app", home: "/Users/u") != nil, "translocated copy refused")
+check(Plan.installProblem(bundlePath: "/Users/u/src/macrest/build/macrest.app", home: "/Users/u") != nil, "build dir refused")
+check(!Plan.isValidID("bad id") && !Plan.isValidID("a/b") && !Plan.isValidID(""), "bad ids rejected")
 
 // MARK: Retention
 check(Retention().args == ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "12"], "default retention args")
@@ -108,6 +137,16 @@ RunFiles.remove("st"); RunFiles.remove("dead")
 check(RunFiles.active().isEmpty, "status files removed")
 
 History.ensureExists()
+// overlapping ticks: one slot, many claimers, exactly one winner
+let slot = date(2026, 12, 20, 3, 30)
+let claims = Locked<[Int64]>([])
+DispatchQueue.concurrentPerform(iterations: 8) { _ in
+    if let id = History.claimSlot(planID: "tick", repoKey: "r", slot: slot) { claims.with { $0.append(id) } }
+}
+check(claims.with { $0.count } == 1 && History.claimSlot(planID: "tick", repoKey: "r", slot: slot) == nil, "a slot is claimed once, however many ticks overlap")
+History.skipSlots(planID: "tick", repoKey: "r", [date(2026, 12, 21, 3, 30), date(2026, 12, 22, 3, 30)], reason: "missed while asleep or off")
+check(History.lastCoveredSlot(planID: "tick") == date(2026, 12, 22, 3, 30), "skipped slots count as covered")
+check(History.intents(planID: "tick").map(\.type) == ["scheduled", "skipped"], "intents: one scheduled, one skipped record")
 var a = OperationRecord(kind: .backup, planID: "p", repoID: "r", title: "p")
 a.pid = getpid()
 History.append(a)
@@ -118,25 +157,84 @@ var crashed = OperationRecord(kind: .backup, planID: "c", repoID: "r", title: "c
 crashed.pid = 999_999
 History.append(crashed)
 let loaded = History.load()
-check(loaded.filter { $0.id == a.id }.count == 1, "history upserts by id")
-check(loaded.first { $0.id == a.id }?.status == .success, "last write wins")
+check(loaded.filter { $0.id == a.id }.count == 1, "a run shows once, computed from its start and finish events")
+check(loaded.first { $0.id == a.id }?.status == .success, "the latest finish wins")
 check(loaded.first { $0.id == a.id }?.message == "done" && loaded.first { $0.id == a.id }?.end != nil, "fields round-trip")
 check(History.log(for: a.id) == "full log text", "run log stored with the row and kept across later writes")
-check(loaded.first { $0.id == crashed.id }?.status == .failed, "dead running record reported as interrupted")
+check(loaded.first { $0.id == crashed.id }?.status == .failed && loaded.first { $0.id == crashed.id }?.message.hasPrefix("Interrupted") == true, "dead running record reported as interrupted")
 
-// pruning: old rows go, but the latest success and latest failure per plan always stay
-func old(_ days: Double, _ s: OperationRecord.Status) -> OperationRecord {
-    var r = OperationRecord(kind: .backup, planID: "old", repoID: "r", title: "old")
-    r.start = Date().addingTimeInterval(-days * 86400); r.end = r.start; r.status = s
-    return r
+// write-once (DECISIONS 33): rows are never changed or removed; state is computed and replays identically
+func sqlite(_ sql: String) -> Int32 {
+    var db: OpaquePointer?
+    guard sqlite3_open(AppPaths.history.path, &db) == SQLITE_OK else { return -1 }
+    defer { sqlite3_close(db) }
+    return sqlite3_exec(db, sql, nil, nil, nil)
 }
-for d in [200.0, 190, 180] { History.append(old(d, .success)) }
-for d in [170.0, 160] { History.append(old(d, .failed)) }
-History.append(a)   // finished write triggers pruning
-let oldRows = History.load().filter { $0.planID == "old" }
-check(oldRows.count == 2 && Set(oldRows.map(\.status)) == [.success, .failed], "pruning keeps the latest success and failure of a plan")
-check(oldRows.first { $0.status == .success }.map { abs($0.start.timeIntervalSinceNow + 180 * 86400) < 60 } == true, "the kept success is the newest one")
-check(History.load().contains { $0.id == a.id }, "recent rows survive pruning")
+History.intent(planID: "p", repoKey: "r", manual: true)
+check(History.intentCount(planID: "p") == 1, "an intent is recorded")
+check(sqlite("UPDATE events SET type = 'x'") != SQLITE_OK && sqlite("DELETE FROM events") != SQLITE_OK
+      && sqlite("UPDATE intents SET type = 'x'") != SQLITE_OK && sqlite("DELETE FROM intents") != SQLITE_OK,
+      "UPDATE and DELETE on events and intents are rejected by triggers")
+let startsNow = History.events(type: "attempt_started"), finishesNow = History.events(type: "attempt_finished")
+check(finishesNow.filter { $0.payload.contains(a.id.uuidString) }.count == 2, "each finish appends; nothing is overwritten")
+let replayed = History.runs(starts: startsNow.shuffled(), finishes: finishesNow)
+check(replayed.map(\.id) == History.load().map(\.id) && replayed.map(\.status) == History.load().map(\.status),
+      "computed runs are the same when replayed")
+// a runner killed mid-phase: its start and log chunks remain, no finish; replay shows Interrupted with the partial log
+var killed = OperationRecord(kind: .backup, planID: "killed", repoID: "r", title: "killed")
+killed.pid = 999_999
+History.append(killed)
+History.logChunk(attempt: killed.id, planID: "killed", seq: 0, phase: "Scanning", text: "[10:00:00] · Scanning\n")
+History.logChunk(attempt: killed.id, planID: "killed", seq: 1, phase: "Uploading new data", text: "[10:00:09] · Uploading new data\n")
+let killedRun = History.load().first { $0.id == killed.id }
+check(killedRun?.status == .failed && killedRun?.message == "Interrupted · runner exited without finishing (last phase: uploading new data)",
+      "a killed run reads as Interrupted with its last phase")
+check(History.log(for: killed.id)?.contains("Uploading new data") == true && History.log(for: killed.id)?.contains("Scanning") == true,
+      "a killed run keeps the log it had appended")
+check(HaltPolicy.consecutiveFailures(planID: "killed", in: History.load()) == 1, "an interrupted run counts toward halting")
+// the app opens read-only: its writes go to the forwarder (macrest-run), never the file
+var forwarded: [History.Event] = []
+let rowsBefore = History.events(type: "observation").count
+History.readOnly = true
+History.forwarder = { forwarded += $0 }
+History.observe(SnapshotObservation(planID: "p", repoKey: "r", at: Date(), count: 1, newest: nil))
+History.readOnly = false
+History.forwarder = nil
+check(forwarded.count == 1 && History.events(type: "observation").count == rowsBefore, "the app can't write: its facts are forwarded")
+// a legacy `runs` table converts once, losslessly, and is kept as runs_legacy
+let legacyHome = home + "-legacy"
+try? FileManager.default.createDirectory(atPath: legacyHome, withIntermediateDirectories: true)
+setenv("MACREST_HOME", legacyHome, 1)
+_ = sqlite("CREATE TABLE runs (id TEXT PRIMARY KEY, kind TEXT, plan_id TEXT, repo_key TEXT, title TEXT, started REAL, ended REAL, status TEXT, message TEXT, pid INTEGER, log TEXT)")
+let legacyID = UUID().uuidString
+_ = sqlite("INSERT INTO runs VALUES ('\(legacyID)', 'backup', 'zfs', 'k', 'zfs', 1000, 1100, 'success', '5 GB added', 42, 'the log')")
+_ = sqlite("INSERT INTO runs VALUES ('\(UUID().uuidString)', 'backup', 'zfs', 'k', 'zfs', 2000, 2005, 'failed', 'dial tcp: timeout', 43, NULL)")
+let converted = History.load()
+check(converted.count == 2 && converted.contains { $0.id.uuidString == legacyID && $0.status == .success && $0.message == "5 GB added" && $0.end == Date(timeIntervalSince1970: 1100) }
+      && History.log(for: UUID(uuidString: legacyID)!) == "the log", "legacy runs convert to events, losslessly")
+check(sqlite("SELECT 1 FROM runs_legacy") == SQLITE_OK && sqlite("SELECT 1 FROM runs") != SQLITE_OK, "the old table is kept as runs_legacy")
+_ = History.load()
+check(History.load().count == 2, "conversion happens once")
+// read-only after the writer closed (idle WAL): the app's normal case
+History.readOnly = true
+check(History.load().count == 2 && History.available, "the app's read-only open reads an idle database")
+History.readOnly = false
+// an old database the app opens before macrest-run converted it: unknown, not empty-and-overdue
+let rawHome = home + "-raw"
+try? FileManager.default.createDirectory(atPath: rawHome, withIntermediateDirectories: true)
+setenv("MACREST_HOME", rawHome, 1)
+_ = sqlite("CREATE TABLE runs (id TEXT PRIMARY KEY, kind TEXT, plan_id TEXT, repo_key TEXT, title TEXT, started REAL, ended REAL, status TEXT, message TEXT, pid INTEGER, log TEXT)")
+_ = sqlite("INSERT INTO runs VALUES ('\(UUID().uuidString)', 'backup', 'zfs', 'k', 'zfs', 1000, 1100, 'success', 'ok', 42, NULL)")
+History.readOnly = true
+check(History.load().isEmpty && !History.available, "before conversion the app reports the log as unavailable, not empty")
+History.readOnly = false
+History.ensureExists()  // what `macrest-run record` does at app launch
+History.readOnly = true
+check(History.load().count == 1 && History.available, "after the launch step the app reads the converted log")
+History.readOnly = false
+try? FileManager.default.removeItem(atPath: rawHome)
+setenv("MACREST_HOME", home, 1)
+try? FileManager.default.removeItem(atPath: legacyHome)
 
 // MARK: secret sources / restic env
 if let r = try? JSONDecoder().decode(Repo.self, from: Data(#"{"uri":"/tmp/x"}"#.utf8)) {
@@ -193,15 +291,63 @@ check(FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(
       && !FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(27 * 3600)).isOK, "an old recorded snapshot is overdue")
 
 // MARK: privacy (DECISIONS 28)
-let h = "/Users/zak"
-check(Privacy.isProtected("/Users/zak/Downloads/x", home: h) && Privacy.isProtected("/Users/zak/Documents", home: h)
-      && Privacy.isProtected("~/Desktop".replacingOccurrences(of: "~", with: h), home: h), "Desktop, Documents, Downloads are guarded")
-check(Privacy.isProtected("/Users/zak", home: h) && Privacy.isProtected("/Users", home: h) && Privacy.isProtected("/", home: h),
-      "a folder that contains a guarded one is guarded")
-check(Privacy.isProtected("/Volumes/USB/photos", home: h) && Privacy.isProtected("/Users/zak/Library/Mobile Documents", home: h),
-      "external volumes and iCloud Drive are guarded")
-check(!Privacy.isProtected("/Users/zak/src", home: h) && !Privacy.isProtected("/opt/data", home: h) && !Privacy.isProtected("/Users/zak/Downloadsx", home: h),
-      "ordinary folders are not")
+let h = "/Users/alex"
+// the macOS home-folder exclude preset: bundled, versioned, with a reason per entry; plans turn entries off
+let homePreset = ExcludePreset.load(ExcludePreset.macOSHome)
+check(homePreset?.version == 1 && (homePreset?.entries.count ?? 0) >= 15 && homePreset?.entries.allSatisfy { !$0.reason.isEmpty && $0.pattern.hasPrefix("$HOME/") } == true
+      && homePreset?.entries.contains { $0.pattern == "$HOME/Library/Mobile Documents" } == true,
+      "the home preset loads: version 1, every entry home-relative with its reason")
+check(ExcludePreset.suggested(for: [NSHomeDirectory()]) == ExcludePreset.macOSHome && ExcludePreset.suggested(for: ["/opt/data"]) == nil
+      && ExcludePreset.suggested(for: [NSHomeDirectory() + "/Documents"]) == nil, "suggested for a home-folder source only")
+var presetPlan = Plan(id: "preset-p", repo: Repo(uri: "/r"), paths: ["/tmp"])
+presetPlan.excludePreset = ExcludePreset.macOSHome
+check(ExcludePreset.file(for: presetPlan) == homePreset?.url.path, "no entries off: restic reads the bundled file")
+presetPlan.presetDisabled = ["$HOME/.cache"]
+let filtered = ExcludePreset.file(for: presetPlan).flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? ""
+check(ExcludePreset.file(for: presetPlan) != homePreset?.url.path && !filtered.contains("$HOME/.cache") && filtered.contains("$HOME/Library/Caches"),
+      "an entry turned off: restic reads a copy without it")
+let presetBack = try? JSONDecoder().decode(Plan.self, from: JSONEncoder().encode(presetPlan))
+check(presetBack?.excludePreset == ExcludePreset.macOSHome && presetBack?.presetDisabled == ["$HOME/.cache"], "preset and its toggles survive save and load")
+check((try? JSONDecoder().decode(Plan.self, from: Data(#"{"id":"old","paths":["/a"]}"#.utf8)))?.excludePreset == nil, "older plans: no preset")
+// the scrubber on its own
+let scr = Scrubber([(name: "RESTIC_PASSWORD", value: "p@ss word/1"), (name: "RESTIC_COMPRESSION", value: "auto"), (name: "B2_ACCOUNT_KEY", value: "K005abcdEFGH")])
+check(scr.scrub("pw p@ss word/1, url p%40ss%20word%2F1, json \"p@ss word\\/1\" key K005abcdEFGH mode auto")
+      == "pw «redacted:RESTIC_PASSWORD», url «redacted:RESTIC_PASSWORD», json \"«redacted:RESTIC_PASSWORD»\" key «redacted:B2_ACCOUNT_KEY» mode auto",
+      "raw, URL-encoded and JSON-escaped forms are redacted; short non-credentials are left alone")
+check(Scrubber.scrubPatterns("rest:https://u:p@nas:8000/ s3:https://AKIA:secret@s3.example.com/b B2_ACCOUNT_KEY=abc x=1")
+      == "rest:https://«redacted»@nas:8000/ s3:https://«redacted»@s3.example.com/b B2_ACCOUNT_KEY=«redacted» x=1",
+      "URL userinfo and credential variables are removed by pattern")
+// which sources need Full Disk Access, which need one folder's prompt, which need nothing
+let needTable: [(String, Privacy.Need)] = [
+    ("/", .fullDiskAccess), ("/Users", .fullDiskAccess), ("/Users/alex", .fullDiskAccess), ("~/", .fullDiskAccess),
+    ("/Users/alex/Documents", .folder("Documents")), ("/Users/alex/Documents/taxes", .folder("Documents")),
+    ("/Users/alex/Downloads", .folder("Downloads")), ("/Users/alex/Desktop/x", .folder("Desktop")),
+    ("/Users/alex/Library/Mobile Documents/com~apple~CloudDocs", .folder("iCloud Drive")),
+    ("/Volumes/USB/photos", .folder("Removable and network volumes")), ("/Volumes", .fullDiskAccess),
+    ("/Users/alex/Library/Mail", .fullDiskAccess), ("/Users/alex/Library", .fullDiskAccess),
+    ("/Users/alex/src", .none), ("/Users/alex/Downloadsx", .none), ("/opt/data", .none), ("/Users/alex/Pictures", .none),
+]
+let wrongNeeds = needTable.filter { Privacy.need($0.0.replacingOccurrences(of: "~", with: h), home: h) != $0.1 }
+check(wrongNeeds.isEmpty, "privacy needs per source: \(wrongNeeds.map(\.0))")
+let docs = Privacy.requirements(["/Users/alex/Documents/taxes", "/Users/alex/Downloads", "/Users/alex/src"], home: h)
+check(docs == Privacy.Requirements(fullDiskAccess: false, folders: ["Documents", "Downloads"]), "folders are collected per plan")
+check(Privacy.requirements(["/Users/alex", "/Users/alex/Documents"], home: h) == Privacy.Requirements(fullDiskAccess: true, folders: []),
+      "Full Disk Access covers the folders")
+check(Privacy.decide(docs, Privacy.Grants()) == .needsFolders(["Documents", "Downloads"]), "needs a grant: both folders")
+check(Privacy.decide(docs, Privacy.Grants(fullDiskAccess: false, folders: ["Documents"])) == .needsFolders(["Downloads"]), "one granted, one to go")
+check(Privacy.decide(docs, Privacy.Grants(fullDiskAccess: false, folders: ["Documents", "Downloads"])) == .ok, "already granted")
+check(Privacy.decide(docs, Privacy.Grants(fullDiskAccess: true)) == .ok, "Full Disk Access grants everything")
+check(Privacy.decide(Privacy.requirements(["/Users/alex/src"], home: h), Privacy.Grants()) == .ok, "unprotected: nothing to ask")
+check(Privacy.decide(Privacy.requirements(["/Users/alex"], home: h), Privacy.Grants()) == .needsFullDiskAccess, "home folder: Full Disk Access")
+let privacyEvents = [
+    History.Event(at: Date(), planID: nil, repoKey: "", type: "privacy", payload: #"{"full_disk_access":false}"#),
+    History.Event(at: Date(), planID: nil, repoKey: "", type: "privacy", payload: #"{"folder":"Documents","ok":true}"#),
+    History.Event(at: Date(), planID: nil, repoKey: "", type: "privacy", payload: #"{"folder":"Downloads","ok":true}"#),
+    History.Event(at: Date(), planID: nil, repoKey: "", type: "privacy", payload: #"{"folder":"Downloads","ok":false}"#),
+]
+check(Privacy.ask(.ok, plan: "p") == nil && Privacy.ask(.needsFolders(["Documents"]), plan: "p")?.title == "macOS will ask to let macrest-run access Documents"
+      && Privacy.ask(.needsFullDiskAccess, plan: "p")?.fullDiskAccess == true, "the up-front warning: none when granted, the folder or Full Disk Access otherwise")
+check(Privacy.grants(privacyEvents) == Privacy.Grants(fullDiskAccess: false, folders: ["Documents"]), "grants come from the log; a later denial wins")
 check(RepositoryTest.decode(RepositoryTest.encode(.existing(total: 212, hosts: 2, listError: nil))) == .existing(total: 212, hosts: 2, listError: nil)
       && RepositoryTest.decode(RepositoryTest.encode(.existing(total: nil, hosts: 0, listError: "b2: 503"))) == .existing(total: nil, hosts: 0, listError: "b2: 503")
       && RepositoryTest.decode(RepositoryTest.encode(.failed("wrong\tpassword"))) == .failed("wrong\tpassword")
@@ -271,15 +417,15 @@ check(tracker.snapshot.errors == 25 && tracker.snapshot.recent?.count == 20, "er
 _ = tracker.feed(line(#"{"message_type":"summary","files_new":1,"data_added":2500000,"total_bytes_processed":10000000,"total_duration":12.5}"#))
 check(tracker.snapshot.phase == "Saving the snapshot", "summary: saving the snapshot")
 let snapsP = try! Restic.decoder.decode([Snapshot].self, from: Data(#"""
-[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/Users/zak"],"hostname":"Mac","id":"old","short_id":"old"},
- {"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/Users/zak/"],"hostname":"Mac","id":"newer","short_id":"newer"},
- {"time":"2026-12-20T10:00:00Z","tree":"t","paths":["/Users/zak","/opt"],"hostname":"M5","id":"otherpaths","short_id":"otherpaths"},
- {"time":"2026-12-20T11:00:00Z","tree":"t","paths":["/Users/zak"],"hostname":"stranger","id":"foreign","short_id":"foreign"}]
+[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/Users/alex"],"hostname":"Mac","id":"old","short_id":"old"},
+ {"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/Users/alex/"],"hostname":"Mac","id":"newer","short_id":"newer"},
+ {"time":"2026-12-20T10:00:00Z","tree":"t","paths":["/Users/alex","/opt"],"hostname":"mbp","id":"otherpaths","short_id":"otherpaths"},
+ {"time":"2026-12-20T11:00:00Z","tree":"t","paths":["/Users/alex"],"hostname":"stranger","id":"foreign","short_id":"foreign"}]
 """#.utf8))
-let zak = Plan(id: "z", repo: Repo(uri: "/r"), paths: ["/Users/zak"])
-check(ParentSelection.choose(zak, snapshots: snapsP, hosts: ["M5", "Mac"])?.id == "newer", "parent: newest of this install's names with exactly the plan's paths")
-check(ParentSelection.choose(zak, snapshots: snapsP, hosts: ["M5"]) == nil, "parent: nothing from this install's names → none (restic decides)")
-check(ParentSelection.choose(Plan(id: "y", repo: Repo(uri: "/r"), paths: ["/Users/zak", "/opt"]), snapshots: snapsP, hosts: ["M5"])?.id == "otherpaths",
+let alexPlan = Plan(id: "z", repo: Repo(uri: "/r"), paths: ["/Users/alex"])
+check(ParentSelection.choose(alexPlan, snapshots: snapsP, hosts: ["mbp", "Mac"])?.id == "newer", "parent: newest of this install's names with exactly the plan's paths")
+check(ParentSelection.choose(alexPlan, snapshots: snapsP, hosts: ["mbp"]) == nil, "parent: nothing from this install's names → none (restic decides)")
+check(ParentSelection.choose(Plan(id: "y", repo: Repo(uri: "/r"), paths: ["/Users/alex", "/opt"]), snapshots: snapsP, hosts: ["mbp"])?.id == "otherpaths",
       "parent: paths must match exactly")
 let est = RunStats.expectation([10, 30, 20, 1000, 25].enumerated().map { RunStats(planID: "z", at: Date(timeIntervalSince1970: Double(100 - $0.offset)), totalFiles: 1, totalBytes: 500 + Int64($0.offset), dataAdded: Int64($0.element), duration: 1) })
 check(est?.total == 500 && est?.new == 25, "estimate: last run's size, median of what recent runs added")
@@ -324,6 +470,26 @@ func churnCheck() async {
 }
 await churnCheck()
 
+// MARK: failed after success: warnings and cleanup (DECISIONS 32)
+let composed = RunMessage.compose("5 GB added · 8 new, 7 changed", warnings: [RunMessage.cleanupPrefix + "repository locked", "37 files unreadable"])
+check(RunMessage.split(composed).summary == "5 GB added · 8 new, 7 changed" && RunMessage.split(composed).warnings.count == 2
+      && RunMessage.cleanupFailed(composed) && !RunMessage.cleanupFailed("5 GB added"), "summary line and warnings line")
+let t0c = Date(timeIntervalSince1970: 1_000_000)
+var evs = [CleanupEvent(planID: "p", repoKey: "k", at: t0c, kind: .pending, reason: "locked")]
+var pend = CleanupState.pending(evs)
+check(pend.count == 1 && pend[0].failedAttempts == 0 && CleanupState.nextAttempt(pend[0]) == t0c.addingTimeInterval(3600),
+      "pending after a failed prune; first retry an hour later")
+for i in 1...4 { evs.append(CleanupEvent(planID: "p", repoKey: "k", at: t0c.addingTimeInterval(Double(i) * 3600), kind: .failed, reason: "locked")) }
+pend = CleanupState.pending(evs)
+check(pend[0].failedAttempts == 4 && CleanupState.nextAttempt(pend[0]) == t0c.addingTimeInterval(4 * 3600 + 43200) && !CleanupState.escalated(pend[0], now: t0c.addingTimeInterval(5 * 3600)),
+      "backoff grows to every 12 h; four failures is not yet red")
+evs.append(CleanupEvent(planID: "p", repoKey: "k", at: t0c.addingTimeInterval(20 * 3600), kind: .failed))
+check(CleanupState.escalated(CleanupState.pending(evs)[0], now: t0c.addingTimeInterval(21 * 3600)), "five failed attempts: red")
+check(CleanupState.escalated(CleanupState.pending([CleanupEvent(planID: "q", repoKey: "k", at: t0c, kind: .pending)])[0], now: t0c.addingTimeInterval(3 * 86400 + 1)),
+      "pending for three days: red")
+evs.append(CleanupEvent(planID: "p", repoKey: "k", at: t0c.addingTimeInterval(22 * 3600), kind: .done))
+check(CleanupState.pending(evs).isEmpty, "a successful cleanup clears it")
+
 // MARK: plan editor logic
 check(RepoLocation.Backend.b2.credentials.filter(\.required).map(\.key) == ["B2_ACCOUNT_ID", "B2_ACCOUNT_KEY"], "B2 needs account id and key")
 check(RepoLocation.Backend.s3.credentials.filter(\.required).map(\.key) == ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
@@ -337,17 +503,17 @@ let schedBack = try? JSONDecoder().decode(Config.self, from: try! JSONEncoder().
 check(schedBack?.plans.first?.schedule == schedPlan.schedule && schedBack?.plans.first?.paths == ["/x"],
       "plan round-trips with its schedule and sources")
 
-for u in ["/Volumes/DEMO/restic", "sftp:zak@nas.lan:/tank/restic", "sftp:nas:/tank", "rest:https://u:p@h.example:8000/r",
+for u in ["/Volumes/DEMO/restic", "sftp:alex@nas.lan:/tank/restic", "sftp:nas:/tank", "rest:https://u:p@h.example:8000/r",
           "s3:s3.amazonaws.com/bucket/sub/dir", "b2:bucket:path/x", "rclone:remote:path", "azure:c:/p"] {
     check(RepoLocation(uri: u).uri == u, "location round-trips through the editor fields: \(u)")
 }
-let sl = RepoLocation(uri: "sftp:zak@nas.lan:/tank/restic")
-check(sl.backend == .sftp && sl.user == "zak" && sl.host == "nas.lan" && sl.path == "/tank/restic", "sftp fields")
+let sl = RepoLocation(uri: "sftp:alex@nas.lan:/tank/restic")
+check(sl.backend == .sftp && sl.user == "alex" && sl.host == "nas.lan" && sl.path == "/tank/restic", "sftp fields")
 check(RepoLocation(uri: "s3:http://minio.lan:9000/b/p").host == "http://minio.lan:9000"
       && RepoLocation(uri: "s3:http://minio.lan:9000/b/p").uri == "s3:http://minio.lan:9000/b/p", "s3 endpoint keeps its scheme")
 
-let kcItems: [(service: String, account: String)] = [("restic-b2", "zak"), ("nas", "zak"), ("nas", "backup")]
-check(KeychainLabel.label(service: "restic-b2", account: "zak", among: kcItems) == "restic-b2", "unique service: account hidden")
+let kcItems: [(service: String, account: String)] = [("restic-b2", "alex"), ("nas", "alex"), ("nas", "backup")]
+check(KeychainLabel.label(service: "restic-b2", account: "alex", among: kcItems) == "restic-b2", "unique service: account hidden")
 check(KeychainLabel.label(service: "nas", account: "backup", among: kcItems) == "nas · backup", "shared service: account shown")
 var led = ConnectionLight()
 check(led.state == .untested, "light starts untested")
@@ -390,21 +556,21 @@ check(EnvSpec.parse(EnvSpec.format(sources: spec.sources, stored: spec.stored)).
 
 // MARK: freshness
 let snaps = try! Restic.decoder.decode([Snapshot].self, from: Data("""
-[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/a"],"hostname":"m5","tags":["laptop"],"id":"a1","short_id":"a1"},
- {"time":"2026-12-17T09:00:00Z","tree":"t","paths":["/a"],"hostname":"m5","tags":["laptop"],"id":"a0","short_id":"a0"},
+[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/a"],"hostname":"mbp","tags":["laptop"],"id":"a1","short_id":"a1"},
+ {"time":"2026-12-17T09:00:00Z","tree":"t","paths":["/a"],"hostname":"mbp","tags":["laptop"],"id":"a0","short_id":"a0"},
  {"time":"2026-12-18T11:00:00Z","tree":"t","paths":["/b"],"hostname":"other","tags":["models"],"id":"b1","short_id":"b1"}]
 """.utf8))
 let t0 = ResticDate.parse("2026-12-18T10:00:00Z")!
 let lap = Plan(id: "laptop", paths: ["/a"], schedule: Schedule(kind: .daily), extraTags: ["laptop"])
-check(FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0.addingTimeInterval(3600), hosts: ["m5"]) == .fresh(snapshot: t0, deadline: t0.addingTimeInterval(26 * 3600)), "fresh within window")
-check(!FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0.addingTimeInterval(27 * 3600), hosts: ["m5"]).isOK, "stale after window")
+check(FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0.addingTimeInterval(3600), hosts: ["mbp"]) == .fresh(snapshot: t0, deadline: t0.addingTimeInterval(26 * 3600)), "fresh within window")
+check(!FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0.addingTimeInterval(27 * 3600), hosts: ["mbp"]).isOK, "stale after window")
 check(FreshnessCheck.evaluate(Plan(id: "x", extraTags: ["nope"]), snapshots: snaps) == .missing, "no matching tag is missing")
 check(FreshnessCheck.evaluate(lap, snapshots: snaps, hosts: ["ghost"]) == .missing, "snapshots from another host don't count")
 check(FreshnessCheck.latest(for: Plan(id: "m", extraTags: ["models"]), in: snaps, hosts: nil)?.id == "b1", "tag filter picks the matching snapshot")
 check(FreshnessCheck.evaluate(Plan(id: "own"), snapshots: snaps) == .missing, "plan without adopted tags only counts its own plan: tag")
 check(FreshnessCheck.evaluate(lap, snapshots: [], now: t0) == .missing, "empty repo is missing")
 check(!localHostname().isEmpty, "local hostname available")
-check(FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0, hosts: ["new-name", "m5"]).isOK, "snapshots under a known older host name still count")
+check(FreshnessCheck.evaluate(lap, snapshots: snaps, now: t0, hosts: ["new-name", "mbp"]).isOK, "snapshots under a known older host name still count")
 
 // MARK: preconditions
 check(Preconditions.parseDF("Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s5 100 50 50 50% /System/Volumes/Data\n") == "/System/Volumes/Data", "df mount point")
@@ -455,11 +621,11 @@ check(legacy?.plans.first { $0.id == "cloud" }?.enabled == false && legacy?.plan
       "old config: plan settings kept")
 // Old restore-only plans become just their repository.
 let roJSON = #"""
-{"plans":[{"id":"archive","repo":{"uri":"b2:old:archive","password":{"keychain":{"service":"b2pw","account":"zak"}}},"enabled":false,"restoreOnly":true},
+{"plans":[{"id":"archive","repo":{"uri":"b2:old:archive","password":{"keychain":{"service":"b2pw","account":"alex"}}},"enabled":false,"restoreOnly":true},
           {"id":"live","repo":{"uri":"/Volumes/x/r"},"paths":["/a"]}]}
 """#
 let ro = try? JSONDecoder().decode(Config.self, from: Data(roJSON.utf8))
-check(ro?.plans.map(\.id) == ["live"] && ro?.repositories.contains { $0.uri == "b2:old:archive" && $0.password == .keychain(service: "b2pw", account: "zak") } == true,
+check(ro?.plans.map(\.id) == ["live"] && ro?.repositories.contains { $0.uri == "b2:old:archive" && $0.password == .keychain(service: "b2pw", account: "alex") } == true,
       "a restore-only plan becomes its repository, losslessly, and the plan goes")
 // Delete rules: blocked while in use; cascade; only macrest's own typed values; history stays.
 var del = Config()
@@ -537,8 +703,8 @@ let promptAnswer = await promptTimeout()
 check(promptAnswer == .run, "no answer to the pre-start prompt means run")
 
 // MARK: host identity
-let seeded = HostIdentity.make(seed: "zaks-mbp", machineHostname: "zaks-mbp.lan.example")
-check(seeded.name == "zaks-mbp" && seeded.knownHosts == ["zaks-mbp.lan.example"], "identity seeds from LocalHostName, remembers machine hostname")
+let seeded = HostIdentity.make(seed: "alexs-mbp", machineHostname: "alexs-mbp.lan.example")
+check(seeded.name == "alexs-mbp" && seeded.knownHosts == ["alexs-mbp.lan.example"], "identity seeds from LocalHostName, remembers machine hostname")
 check(HostIdentity.make(seed: "box.local", machineHostname: "box").knownHosts.isEmpty, "domain lopped off the seed; no duplicate known host")
 check(HostIdentity.make(seed: nil, machineHostname: "h").name.hasPrefix("mac-"), "random name when LocalHostName is unset")
 let idA = HostIdentity.current(), idB = HostIdentity.current()
@@ -557,6 +723,7 @@ func endToEnd() async {
     let script = """
     #!/bin/bash
     case "$1" in
+      version) echo "restic 0.99.1 compiled with go1.99 on darwin/arm64"; exit 0 ;;
       backup)
         case "$*" in *plan:share*) echo "backup" >> "$MACREST_HOME/share-marks.txt" ;; esac
         case "$*" in *plan:shareslow*) sleep 1 ;; esac
@@ -614,6 +781,16 @@ func endToEnd() async {
     setenv("MACREST_TEST_PARENT_HOST", knownName, 1)
     _ = await BackupRunner(planID: "parented").run()
     let parentArgs = (try? String(contentsOfFile: home + "/restic-args.txt", encoding: .utf8)) ?? ""
+    var presetCfg = ConfigStore.load()
+    if let i = presetCfg.plans.firstIndex(where: { $0.id == "e2e" }) {
+        presetCfg.plans[i].excludePreset = ExcludePreset.macOSHome
+        ConfigStore.save(presetCfg)
+        _ = await BackupRunner(planID: "e2e").run()
+        let presetArgs = (try? String(contentsOfFile: home + "/restic-args.txt", encoding: .utf8)) ?? ""
+        check(presetArgs.contains("--exclude-file \(homePreset?.url.path ?? "?")"), "restic receives the preset's file (\(presetArgs.prefix(300)))")
+        presetCfg.plans[i].excludePreset = nil
+        ConfigStore.save(presetCfg)
+    }
     check(parentArgs.contains(" -v ") && parentArgs.contains("--parent s4"), "backup runs verbose, with the parent picked from a known host (\(parentArgs))")
     unsetenv("MACREST_TEST_PARENT_HOST")
     ConfigStore.save(cfg)
@@ -670,6 +847,33 @@ func endToEnd() async {
           "failed setup: couldn't start, with the command's reason (\(noStart?.message ?? ""))")
     check(!FileManager.default.fileExists(atPath: home + "/restic-args.txt"), "restic never runs after a failed setup")
     check(((try? String(contentsOfFile: marks, encoding: .utf8)) ?? "").contains("teardown-after-fail"), "teardown runs after a failed setup too")
+    // Secrets never reach the log, run files or CLI output: scrubbed by value (password file, command source, extra
+    // variable) and by pattern (URL userinfo, NAME=value), even when a hook prints them.
+    let fileSecret = "pwfile-SECRET-8841", cmdSecret = "cmdsrc-SECRET-5512", urlSecret = "userinfo-SECRET-7731"
+    try? fileSecret.write(toFile: home + "/scrub-pw", atomically: true, encoding: .utf8)
+    var leaky = dest; leaky.id = "leaky-repo"
+    leaky.password = .file(home + "/scrub-pw")
+    leaky.env = ["AWS_SECRET_ACCESS_KEY": .command("echo \(cmdSecret)")]
+    leaky.teardownCommand = "echo \(fileSecret) \(cmdSecret) rest:https://alex:\(urlSecret)@nas/ RESTIC_REST_PASSWORD=\(urlSecret); exit 3"
+    var leakCfg = hooks
+    leakCfg.plans = [Plan(id: "leaky", repo: leaky, paths: [home])]
+    ConfigStore.save(leakCfg)
+    let leakRun = await BackupRunner(planID: "leaky").run()
+    func leaks(_ text: String) -> [String] { [fileSecret, cmdSecret, urlSecret].filter { text.contains($0) } }
+    let dbText = ["", "-wal"].compactMap { try? Data(contentsOf: URL(fileURLWithPath: AppPaths.history.path + $0)) }
+        .map { String(decoding: $0, as: UTF8.self) }.joined()
+    let runText = ((try? FileManager.default.contentsOfDirectory(atPath: AppPaths.runDir.path)) ?? [])
+        .compactMap { try? String(contentsOfFile: AppPaths.runDir.appendingPathComponent($0).path, encoding: .utf8) }.joined()
+    let cliText = History.events(after: 0).map(History.cliLine).joined(separator: "\n")
+    let leakLog = leakRun.flatMap { History.log(for: $0.id) } ?? ""
+    check(leakRun != nil && leakLog.contains("teardown failed") && leakLog.contains("«redacted:RESTIC_PASSWORD»")
+          && leakLog.contains("«redacted:AWS_SECRET_ACCESS_KEY»") && leakLog.contains("https://«redacted»@nas"),
+          "a hook printing secrets: the log keeps the line, with each secret redacted (\(leakLog.suffix(300)))")
+    check(leakRun?.restic == "0.99.1 (\(home)/restic)" && History.load().first { $0.id == leakRun?.id }?.restic == leakRun?.restic
+          && (History.log(for: leakRun!.id) ?? "").contains("restic:  "), "each run records which restic ran it (\(leakRun?.restic ?? "nil"))")
+    check(leaks(leakRun?.message ?? "").isEmpty, "the record a run returns (toast, notification) is scrubbed too (\(leakRun?.message ?? ""))")
+    check(leaks(dbText).isEmpty && leaks(runText).isEmpty && leaks(cliText).isEmpty,
+          "no secret bytes in history.sqlite, run/ files or CLI output (\(leaks(dbText)) \(leaks(runText)) \(leaks(cliText)))")
     // Stop while setup runs (a slow microVM boot): cancelled, promptly, and teardown still runs.
     let stopMark = home + "/stop-mark.txt"
     var slow = hooks
@@ -750,6 +954,32 @@ func endToEnd() async {
     close(other)
     ConfigStore.save(cfg)
 
+    // The cleanup agent: nothing pending → exits without reading a secret; pending → forget, then done.
+    let ccounter = home + "/cleanup-secret-reads.txt"
+    var cleanCfg = cfg
+    let cleanRepo = Repo(id: "clean-repo", uri: home + "/repo", password: .command("echo read >> \(ccounter); echo hunter2"))
+    cleanCfg.plans = [Plan(id: "cleanme", repo: cleanRepo, paths: [home])]
+    ConfigStore.save(cleanCfg)
+    var cl: [String] = []
+    let noop = await BackupRunner.cleanup(repositoryRef: "clean-repo") { cl.append($0) }
+    check(noop == 0 && cl == ["Nothing to clean up"] && !FileManager.default.fileExists(atPath: ccounter),
+          "cleanup tick with nothing pending: no secrets read, no restic (\(cl))")
+    History.cleanup(CleanupEvent(planID: "cleanme", repoKey: cleanRepo.key, at: Date(), kind: .pending, reason: "locked"))
+    cl = []
+    _ = await BackupRunner.cleanup(repositoryRef: "clean-repo") { cl.append($0) }
+    check(cl == ["Cleanup not due yet"] && !FileManager.default.fileExists(atPath: ccounter), "pending but not due: still nothing read")
+    cl = []
+    let forced = await BackupRunner.cleanup(repositoryRef: "clean-repo", now: true) { cl.append($0) }
+    check(forced == 0 && cl.contains("cleanme: cleaned up") && CleanupState.pending(History.cleanupEvents(repoKey: cleanRepo.key)).isEmpty,
+          "Clean Up Now ignores the backoff and clears the pending cleanup (\(cl))")
+    // One writer per repository: a second writer waits, and gives up after its timeout.
+    let w1 = try? await RepoWriteLock.acquire(cleanRepo, planID: "first")
+    var waitedFor = ""
+    let w2 = try? await RepoWriteLock.acquire(cleanRepo, planID: "second", timeout: 1.5) { waitedFor = $0 }
+    check(w1 != nil && w2 == nil && waitedFor == "first", "a second writer waits for the first, then gives up (\(waitedFor))")
+    _ = w1
+    ConfigStore.save(cfg)
+
     var gone = cfg; gone.plans = [Plan(id: "usb", repo: Repo(uri: "/Volumes/macrest-selfcheck-absent/repo", password: .none), paths: [home])]
     ConfigStore.save(gone)
     let unmounted = await BackupRunner(planID: "usb").run()
@@ -792,8 +1022,42 @@ check(Set(demoRuns.map(\.status)) == [.success, .failed, .couldntStart, .cancell
 check(ConfigStore.load().plans.contains { $0.repo.hasHooks }, "demo config includes a repository with a setup command")
 check(ConfigStore.load().repositories.contains { r in !ConfigStore.load().plans.contains { $0.repositoryID == r.ref } },
       "demo config includes a repository no backup uses")
+// The app and `macrest-run status --json` show the same thing for a fixture store (DECISIONS 35): the app's inputs,
+// assembled as AppState does, give the overview the CLI prints, and the CLI's JSON reads back to it exactly.
+let fixedNow = Date()
+let cliInputs = StatusStore.load(now: fixedNow)
+var appInputs = StatusInputs(config: ConfigStore.load(), history: History.load(), observations: History.latestObservations(),
+                             cleanup: Dictionary(CleanupState.pending(History.cleanupEvents()).map { ($0.planID, $0) }, uniquingKeysWith: { a, _ in a }),
+                             live: StatusStore.liveRuns(), hosts: HostIdentity.current().all,
+                             grants: Privacy.grants(History.events(type: "privacy")), historyAvailable: History.available, now: fixedNow)
+appInputs.snapshots = [:]
+let appView = Status.overview(appInputs, scheduler: .on), cliView = Status.overview(cliInputs, scheduler: .on)
+let cliJSON = try! Status.jsonEncoder.encode(cliView)
+let readBack = try? Status.jsonDecoder.decode(Status.Overview.self, from: cliJSON)
+check(appView == cliView && readBack.map { o in
+          // dates go through ISO 8601 (whole seconds): compare everything else, and dates to the second
+          o.plans.map(\.id) == appView.plans.map(\.id) && o.plans.map(\.text) == appView.plans.map(\.text)
+              && o.plans.map(\.tone) == appView.plans.map(\.tone) && o.repositories == appView.repositories
+              && zip(o.plans, appView.plans).allSatisfy { abs(($0.nextRun ?? .distantPast).timeIntervalSince($1.nextRun ?? .distantPast)) < 1 }
+      } == true, "the app's model and status --json agree for the demo store")
+check(appView.plans.count == ConfigStore.load().plans.count && Set(appView.plans.map(\.tone)).isSuperset(of: [.ok, .headsUp, .scheduled]),
+      "the demo overview covers every plan, in more than one state")
+check(Status.text(appView).contains("demo-") && Status.text(appView).contains("Repositories"), "status as text lists plans and repositories")
 setenv("MACREST_HOME", home, 1)
 try? FileManager.default.removeItem(atPath: demoHome)
+
+// The app is a renderer (DECISIONS 35): its sources never touch the database, the run files, processes, the Keychain
+// or restic directly; MacrestCore's Status and Commands do.
+let appDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../macrest")
+let forbidden = ["import SQLite3", "sqlite3_", "RunFiles", "AppPaths.runDir", "AppPaths.status", "AppPaths.lock",
+                 "Process()", "posix_spawn", "SpawnedProcess", "Keychain.", "SecItem", "Restic(", "Restic.locate",
+                 "ResticEnv", ".resolving(", "launchctl"]
+let appSources = ((try? FileManager.default.contentsOfDirectory(atPath: appDir.path)) ?? []).filter { $0.hasSuffix(".swift") }
+let offences = appSources.flatMap { f -> [String] in
+    let text = (try? String(contentsOf: appDir.appendingPathComponent(f), encoding: .utf8)) ?? ""
+    return forbidden.filter { text.contains($0) }.map { "\(f): \($0)" }
+}
+check(!appSources.isEmpty && offences.isEmpty, "the app target only renders and calls Commands (\(offences))")
 
 print(failures == 0 ? "OK — \(total) checks passed" : "\(failures) of \(total) checks FAILED")
 try? FileManager.default.removeItem(atPath: home)

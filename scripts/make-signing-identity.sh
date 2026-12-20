@@ -7,7 +7,7 @@ set -euo pipefail
 NAME="${MACREST_SIGN_ID:-macrest local signing}"
 KC="$HOME/Library/Keychains/login.keychain-db"
 
-if security find-identity -v -p codesigning | grep -qF "\"$NAME\""; then
+if grep -qF "\"$NAME\"" <<<"$(security find-identity -v -p codesigning)"; then
   echo "Identity \"$NAME\" already exists and is trusted for code signing."; exit 0
 fi
 

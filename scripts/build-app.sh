@@ -15,6 +15,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/macrest" "$APP/Contents/MacOS/macrest"
 cp "$BIN/macrest-run" "$APP/Contents/MacOS/macrest-run"
 cp Resources/macrest.icns "$APP/Contents/Resources/macrest.icns"
+cp -R Resources/excludes "$APP/Contents/Resources/excludes"
+# The one background item (SMAppService.agent), DECISIONS 20.
+mkdir -p "$APP/Contents/Library/LaunchAgents"
+cp Resources/LaunchAgents/io.github.zblach.macrest.tick.plist "$APP/Contents/Library/LaunchAgents/"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -36,14 +40,29 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+# Build number: the commit count (BUILD_NUMBER overrides it, e.g. when building from a copy without .git).
+BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist"
+# The commit the build came from, with -dirty when the tree had uncommitted changes (GIT_COMMIT overrides it, e.g.
+# when building from a copy without .git). Shown in About and `macrest-run --version`, and recorded on every run.
+if [[ -z "${GIT_COMMIT:-}" ]]; then
+  GIT_COMMIT="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  [[ "$GIT_COMMIT" != unknown && -n "$(git status --porcelain 2>/dev/null)" ]] && GIT_COMMIT="$GIT_COMMIT-dirty"
+fi
+/usr/libexec/PlistBuddy -c "Add :MacrestGitCommit string $GIT_COMMIT" "$APP/Contents/Info.plist"
+
 if [[ -n "${RESTIC_BIN:-}" ]]; then
   cp "$RESTIC_BIN" "$APP/Contents/Resources/restic"
 fi
 
 # A stable identity keeps privacy grants (Full Disk Access) across rebuilds; ad-hoc loses them every build.
 SIGN_ID="${MACREST_SIGN_ID:-macrest local signing}"
-if security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$SIGN_ID\""; then
+# Not `-v`: that lists only trusted identities, and an imported self-signed one (CI) is valid for signing but untrusted.
+if grep -qF "\"$SIGN_ID\"" <<<"$(security find-identity -p codesigning 2>/dev/null)"; then
   SIGN=("$SIGN_ID")
+elif [[ "${MACREST_REQUIRE_SIGN:-}" == 1 ]]; then
+  echo "error: no \"$SIGN_ID\" identity, and MACREST_REQUIRE_SIGN=1 forbids signing ad-hoc." >&2
+  exit 1
 else
   SIGN=(-)
   echo "warning: no \"$SIGN_ID\" identity; signing ad-hoc, so Full Disk Access resets on every build." >&2

@@ -225,7 +225,7 @@ public enum Preflight {
     /// The checks after setup, in order; the first problem stops them. `step` reports progress. Sources are checked
     /// only in the runner (`includeSources`): Full Disk Access belongs to macrest-run, so the app's answer would differ.
     public static func checks(_ plan: Plan, restic: Restic, stored: StoredSecrets? = nil, job: ResticJob? = nil,
-                              includeSources: Bool = true, step: (Step) -> Void = { _ in }) async -> String? {
+                              includeSources: Bool = true, interactive: Bool = false, step: (Step) -> Void = { _ in }) async -> String? {
         step(.destination)
         if let p = await Preconditions.destinationProblem(plan.repo) { return p }
         if let t = Endpoint.target(for: plan.repo) {
@@ -241,10 +241,33 @@ public enum Preflight {
         }
         if includeSources {
             step(.sources)
-            // Without Full Disk Access, reading a guarded folder would raise a privacy prompt mid-transfer (or skip
-            // files). Stop here instead, with the fix in the reason (DECISIONS 28).
-            if let p = plan.paths.first(where: { Privacy.isProtected($0) }), !Privacy.hasFullDiskAccess() {
-                return "\(Privacy.fullDiskAccessHint) to read \(p). Add it in System Settings › Privacy & Security › Full Disk Access."
+            // A prompt belongs in Test, never in the middle of a scheduled transfer (DECISIONS 28): a scheduled run
+            // touches a guarded folder only once a Test has opened it; Full Disk Access is checked up front.
+            let req = Privacy.requirements(plan.paths)
+            if !req.isEmpty {
+                let fda = Privacy.hasFullDiskAccess()
+                Privacy.recordFullDiskAccess(fda)
+                if !fda {
+                    if req.fullDiskAccess {
+                        let p = plan.paths.first { Privacy.need($0) == .fullDiskAccess } ?? plan.paths[0]
+                        return "\(Privacy.fullDiskAccessHint) to read \(p). Add it in System Settings › Privacy & Security › Full Disk Access."
+                    }
+                    if interactive {
+                        // Opening each folder now shows macOS's one prompt, attributed to macrest-run, while someone watches.
+                        for folder in req.folders {
+                            let paths = plan.paths.filter { Privacy.need($0) == .folder(folder) }
+                            let ok = sourceProblem(paths) == nil
+                            Privacy.recordFolder(folder, ok: ok)
+                            if !ok { return Privacy.folderHint([folder]) + ". Allow it in System Settings › Privacy & Security › Files & Folders." }
+                        }
+                    } else {
+                        let granted = Privacy.grants(History.events(type: "privacy")).folders
+                        let missing = req.folders.filter { !granted.contains($0) }
+                        if !missing.isEmpty {
+                            return Privacy.folderHint(missing) + ". Open the backup in macrest and press Test once to allow it."
+                        }
+                    }
+                }
             }
             if let p = sourceProblem(plan.paths) { return p }
         }
@@ -350,21 +373,111 @@ public enum Privacy {
         return true
     }
 
-    /// Folders macOS guards with a per-folder prompt or Full Disk Access.
-    static func protectedRoots(home: String) -> [String] {
-        ["Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music"].map { home + "/" + $0 } + ["/Volumes"]
-    }
+    /// What a source needs from macOS privacy (DECISIONS 28, amended):
+    /// - the home folder or anything above it (`/Users`, `/`) reads every guarded folder at once: Full Disk Access;
+    /// - a source that is, or sits inside, one folder macOS asks about (Desktop, Documents, Downloads, iCloud Drive,
+    ///   removable or network volumes): that folder's one-time prompt, shown during Test;
+    /// - the rest of `~/Library` (Mail, Messages, Safari, app containers…) has no prompt: Full Disk Access;
+    /// - anything else: nothing.
+    public enum Need: Equatable, Hashable { case none, folder(String), fullDiskAccess }
 
-    /// A source is protected when it is inside a guarded folder, or contains one (backing up the home folder reads
-    /// Desktop and Documents too).
-    public static func isProtected(_ raw: String, home: String = NSHomeDirectory()) -> Bool {
+    public static func need(_ raw: String, home: String = NSHomeDirectory()) -> Need {
         var path = (raw as NSString).expandingTildeInPath
         while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
-        return protectedRoots(home: home).contains { root in
-            path == root || path.hasPrefix(root + "/") || root.hasPrefix(path == "/" ? "/" : path + "/")
+        let h = home.hasSuffix("/") ? String(home.dropLast()) : home
+        func within(_ root: String) -> Bool { path == root || path.hasPrefix(root + "/") }
+        if path == "/" || h == path || h.hasPrefix(path + "/") { return .fullDiskAccess }
+        for (sub, name) in [("Desktop", "Desktop"), ("Documents", "Documents"), ("Downloads", "Downloads"),
+                            ("Library/Mobile Documents", "iCloud Drive")] where within(h + "/" + sub) { return .folder(name) }
+        if within(h + "/Library") { return .fullDiskAccess }
+        if path == "/Volumes" { return .fullDiskAccess }
+        if path.hasPrefix("/Volumes/") { return .folder("Removable and network volumes") }
+        return .none
+    }
+
+    /// What a plan's sources need together: Full Disk Access if any source does, else the folders' prompts.
+    public struct Requirements: Equatable {
+        public var fullDiskAccess = false
+        public var folders: [String] = []
+        public init(fullDiskAccess: Bool = false, folders: [String] = []) { self.fullDiskAccess = fullDiskAccess; self.folders = folders }
+        public var isEmpty: Bool { !fullDiskAccess && folders.isEmpty }
+    }
+    public static func requirements(_ paths: [String], home: String = NSHomeDirectory()) -> Requirements {
+        var r = Requirements()
+        for p in paths {
+            switch need(p, home: home) {
+            case .none: break
+            case .fullDiskAccess: r.fullDiskAccess = true
+            case .folder(let f): if !r.folders.contains(f) { r.folders.append(f) }
+            }
+        }
+        if r.fullDiskAccess { r.folders = [] }  // Full Disk Access covers the folders too
+        return r
+    }
+
+    /// What macrest-run is known to have: Full Disk Access as last checked, and folders a Test opened successfully.
+    public struct Grants: Equatable {
+        public var fullDiskAccess: Bool?
+        public var folders: Set<String> = []
+        public init(fullDiskAccess: Bool? = nil, folders: Set<String> = []) { self.fullDiskAccess = fullDiskAccess; self.folders = folders }
+    }
+
+    public enum Decision: Equatable { case ok, needsFullDiskAccess, needsFolders([String]) }
+    /// Whether a plan can read its sources without macOS asking. Unknown Full Disk Access counts as missing.
+    public static func decide(_ r: Requirements, _ g: Grants) -> Decision {
+        if g.fullDiskAccess == true || r.isEmpty { return .ok }
+        if r.fullDiskAccess { return .needsFullDiskAccess }
+        let missing = r.folders.filter { !g.folders.contains($0) }
+        return missing.isEmpty ? .ok : .needsFolders(missing)
+    }
+
+    /// From the execution log: macrest-run records what it found each time it checks (`privacy` events).
+    public static func grants(_ events: [History.Event]) -> Grants {
+        var g = Grants()
+        for e in events {
+            guard let d = (try? JSONSerialization.jsonObject(with: Data(e.payload.utf8))) as? [String: Any] else { continue }
+            if let f = d["full_disk_access"] as? Bool { g.fullDiskAccess = f }
+            if let folder = d["folder"] as? String, let ok = d["ok"] as? Bool {
+                if ok { g.folders.insert(folder) } else { g.folders.remove(folder) }
+            }
+        }
+        return g
+    }
+    public static func recordFullDiskAccess(_ ok: Bool) {
+        History.append(events: [History.Event(at: Date(), planID: nil, repoKey: "", type: "privacy", payload: "{\"full_disk_access\":\(ok)}")])
+    }
+    public static func recordFolder(_ folder: String, ok: Bool) {
+        let f = (try? JSONSerialization.data(withJSONObject: ["folder": folder, "ok": ok], options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        History.append(events: [History.Event(at: Date(), planID: nil, repoKey: "", type: "privacy", payload: f)])
+    }
+
+    /// A source is protected when macOS would ask, or needs Full Disk Access, to read it.
+    public static func isProtected(_ raw: String, home: String = NSHomeDirectory()) -> Bool { need(raw, home: home) != .none }
+
+    /// The up-front warning before the first Test or Back Up Now that needs a grant (nil when nothing is needed).
+    public struct Ask: Equatable {
+        public let title: String, body: String, fullDiskAccess: Bool
+    }
+    public static func ask(_ d: Decision, plan: String) -> Ask? {
+        switch d {
+        case .ok: return nil
+        case .needsFullDiskAccess:
+            return Ask(title: "macrest-run needs Full Disk Access to back up “\(plan)”",
+                       body: "This backup reads your home folder, which includes folders macOS guards (Desktop, Documents, Mail, Messages…). Add macrest-run under System Settings › Privacy & Security › Full Disk Access, then press Test. It's a one-time step; scheduled backups never ask.",
+                       fullDiskAccess: true)
+        case .needsFolders(let f):
+            let list = f.joined(separator: " and ")
+            return Ask(title: "macOS will ask to let macrest-run access \(list)",
+                       body: "Continue runs a test now, so macOS asks once while you're here. Allow it, and scheduled backups of “\(plan)” read \(list) without asking again. If you don't, they report that they couldn't start instead.",
+                       fullDiskAccess: false)
         }
     }
 
+    public static func folderHint(_ folders: [String]) -> String {
+        "macrest-run needs access to " + folders.joined(separator: ", ")
+    }
+    /// System Settings › Privacy & Security › Files & Folders.
+    public static let filesAndFoldersURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
     public static let fullDiskAccessHint = "macrest-run needs Full Disk Access"
     /// System Settings › Privacy & Security › Full Disk Access.
     /// (On macOS 27 this form scrolls Privacy & Security to the Full Disk Access row; the newer

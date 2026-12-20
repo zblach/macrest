@@ -1,0 +1,33 @@
+# macrest exclude preset: macos-home, version 1
+# Things in a macOS home folder that are caches, rebuildable, or cloud placeholders. Reading them is slow or useless,
+# and some (iCloud, File Provider) download every file on access. Each line is a restic pattern; restic expands $HOME.
+# A plan can turn any entry off; the rest still apply. Updated with the app.
+
+# Caches: rebuilt by the apps that own them.
+$HOME/Library/Caches
+# Logs: diagnostic output, rotated by macOS.
+$HOME/Library/Logs
+# Biome: Siri and system usage streams; not readable without Full Disk Access, rebuilt by macOS.
+$HOME/Library/Biome
+# iCloud Drive: placeholders download on read (and fail with EDEADLK); back up iCloud from a source that holds files.
+$HOME/Library/Mobile Documents
+# File Provider (Dropbox, Google Drive, OneDrive…): same as iCloud, placeholders that download on read.
+$HOME/Library/CloudStorage
+# Sandboxed apps' caches.
+$HOME/Library/Containers/*/Data/Library/Caches
+$HOME/Library/Group Containers/*/Library/Caches
+# The container tool's disk images: sparse, hundreds of GB on paper, rebuilt from images.
+$HOME/Library/Application Support/com.apple.container*
+# Xcode build products and simulators: rebuildable, large.
+$HOME/Library/Developer/Xcode/DerivedData
+$HOME/Library/Developer/CoreSimulator
+# Spotlight's index of this account: rebuilt by macOS.
+$HOME/Library/Metadata/CoreSpotlight
+# Window state for reopening apps: transient (absent until an app saves some).
+$HOME/Library/Saved Application State
+# System services' sandbox data: caches and state, not documents.
+$HOME/Library/Daemon Containers
+# The Trash.
+$HOME/.Trash
+# Command-line tools' caches (XDG).
+$HOME/.cache

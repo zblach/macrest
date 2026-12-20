@@ -85,7 +85,7 @@ Folder hierarchies are rejected as overkill: drag/drop, expand state, selection 
 for a list that typically has two to five items. If the list outgrows that (more than ~8 plans), add an optional
 single-level `group: String?` on `Plan`, rendered as one sidebar `Section` per group, set from Advanced. No nesting.
 
-## 13. Run lifecycle: events, a view, an explicit state machine (designed, not built)
+## 13. Run lifecycle: events, a view, an explicit state machine (events and the computed view built, see 33; stalled not built)
 Today `runs` has one row per run, written at start and overwritten at finish. That cannot represent a run that never
 started, a failure after success, retries, or an interrupted long run. Design:
 
@@ -140,7 +140,7 @@ started, a failure after success, retries, or an interrupted long run. Design:
 - **Catch-up is not a mechanism**, just the choice of the next scheduled run's `fire_at` (next occurrence, or now when overdue).
 - **The next scheduled run is written when a run starts**, not when it ends, so overruns keep their next tick on record.
 
-## 15. Everything is a delay: intents and attempts (supersedes parts of 13 and 14)
+## 15. Everything is a delay: intents and attempts (supersedes parts of 13 and 14; intents built, see 33)
 `missed`, `skipped`, `superseded`, retry and catch-up were five names for one fact: a backup that was meant to happen
 has not happened yet. Replaced by one model:
 - A plan has one nullable value, **`due_since`** (the oldest unsatisfied planned time): set by a tick when null, cleared by a
@@ -160,7 +160,7 @@ has not happened yet. Replaced by one model:
 Rejected: separate states for each cause of lateness; a catch-up policy as its own concept.
 See `docs/LIFECYCLE.md`.
 
-## 16. Wanted, happened, computed (refines 13 and 15)
+## 16. Wanted, happened, computed (refines 13 and 15; built, see 33)
 Three layers, each with one job: **intents** (what we wanted: immutable "a backup was due at T"), **events** (what happened:
 append-only, including attempts, outcomes and observations such as "the repository shows a snapshot"), and **computed state**
 (whether an intent is satisfied, how late, the reason, the colour), derived from the two and never stored. An intent is
@@ -170,7 +170,7 @@ observed and appends the missing observations. Closed intents give lateness hist
 Rejected: a mutable `status` on intents (two sources of truth); dropping the event table; deriving everything with no
 intents table (loses lateness history). Replaces the "one nullable `due_since` value" wording in entry 15.
 
-## 17. The database is a write-once log
+## 17. The database is a write-once log (built, see 33)
 No row is ever updated. `intents`, `run_events` and `run_log` (log text as append-only chunks, so a crashed run keeps what it
 printed) only receive inserts; a run's status and an intent's lateness are views. This replaces today's upserted `runs` row
 (pre-release, so the old table is dropped, not migrated). The database enforces it: `BEFORE UPDATE` triggers abort on every
@@ -209,7 +209,27 @@ agent reload while that plan's backup holds its run lock, because `bootout` woul
 
 ## 20. launchd is the daemon; the runner decides; the app presents
 Rule: **decouple UI from function.** Nothing that makes backups happen may depend on a UI process.
-- **Per-plan LaunchAgents stay** as the durable clock: they fire whether or not anything of ours is running.
+- **One background item is the durable clock** (amended for 0.1.0; it replaced per-plan LaunchAgents generated from
+  the config). The app bundles `Contents/Library/LaunchAgents/io.github.zblach.macrest.tick.plist` and registers it
+  with `SMAppService.agent` once, at first setup, or when the user turns scheduling on in macrest. launchd runs
+  `macrest-run tick` every minute, whether or not the app is open. Nothing is generated, so nothing can drift or be
+  found modified, and the only switch outside macrest is the one macOS gives every app: System Settings › General ›
+  Login Items. macrest respects it: it never re-registers behind the user's back, it shows "Scheduled backups are
+  off" with a way back, and it records the observed on/off as a `scheduler` event so history explains a gap.
+- **The tick decides from config and the log, with no secrets.** For each enabled plan it lists the schedule's slots
+  since the last one decided (or since the plan last ran), claims the newest with an intent that is unique per plan
+  and slot (so overlapping ticks can't start a run twice), and starts `macrest-run run <plan> --intent <id>` detached
+  (its own process group and responsible process). Slots missed while the Mac slept or was off become one run for the
+  most recent and one `skipped` intent for the rest. A new plan starts at its next slot rather than catching up. The
+  tick also starts a pending cleanup whose backoff has passed (this replaced the per-repository cleanup agents).
+  Pause and resume are config (`enabled`), from the app or `macrest-run pause|resume <plan>`.
+- **Retired**: the first launch of this build boots out and deletes earlier builds' `io.github.zblach.macrest.plan.*`
+  and `.cleanup.*` agents (one whose backup is running is left for a later tick). Nothing else in
+  `~/Library/LaunchAgents` is touched.
+- **The pre-start question is the tick's**, 5 minutes before the slot: the tick records `prompt_asked` and posts it; the
+  app shows it and records the answer as `prompt_answer` (through `macrest-run record`, which ticks at once). At the
+  slot: no answer runs on time; Run Now starts at once and covers the slot; Postpone holds it an hour; Skip records the
+  slot skipped. A run starts already decided and never waits on the app.
   Rejected: a long-lived macrest daemon owning scheduling (one more process to keep alive, and less durable).
 - **`macrest-run` is the brain of each tick.** It reads durable state (config, history, ephemeral markers) and decides:
   run, stay quiet while halted, or ask. A **halt** (not "pause": paused is reserved for user intent) is computed
@@ -224,7 +244,9 @@ Rule: **decouple UI from function.** Nothing that makes backups happen may depen
 - **Halted**: N (3) consecutive failed runs; computed from history, quiet probing, auto-resumes (see 20).
 - **Stalled**: a live run making no progress (bytes done unchanged for about 10 min), e.g. a dead NFS mount or link.
   A live state with one notification per run, never a history outcome; the user decides whether to stop it.
-- **Overrun**: a run outlasting its schedule period (built). A projected collision (now + restic ETA past the next
+- **Overrun**: a run outlasting its schedule period (built).
+- **Failed after success**: the backup is saved but a later step isn't (cleanup, unreadable files): orange "Backed up"
+  with the warnings on a second line; never halts (32). A projected collision (now + restic ETA past the next
   slot, once past ~5 min or 10%) is an early overrun warning, not a stall.
 
 ## 22. One colour map (Tone), shown in a legend
@@ -397,10 +419,94 @@ the "≈ Y new (N files changed since the last run)" shown while restic scans. I
 when the journal can't answer: dropped or must-rescan events, a changed volume UUID, a source on a volume without a
 journal (NFS, SMB, anylinuxfs), or no answer within 10 s. An estimate only: restic still reads everything it would.
 
+## 32. Failed after success; cleanup retries on its own; one writer per repository
+- A run whose backup is saved but whose cleanup (forget/prune) failed, or that skipped unreadable files, is an orange
+  "Backed up" with the warnings on an orange second line (the summary stays one line). It is not a failure, does not
+  count toward halting, and doesn't change OK/overdue (the snapshot exists).
+- **Cleanup is retried without another backup.** A failed forget/prune records "cleanup pending" in history. One
+  cleanup agent per repository (`io.github.zblach.macrest.cleanup.<key>`, hourly at :15) runs `macrest-run cleanup`:
+  with nothing pending, or not due, it exits at once (no secrets, no restic); otherwise, after backoff (1 h, 2 h, 4 h,
+  8 h, then every 12 h) it takes the repository's write lock, runs setup, clears stale locks, runs forget/prune for each
+  pending plan, and tears down. "Clean Up Now" (repository page, plan menu) ignores the backoff. A later backup's own
+  successful forget also clears it. After 5 failed attempts or 3 days pending: red "Retention hasn't run since …; the
+  repository keeps growing", with one notification.
+- **Stale locks**: a restic killed earlier can leave a lock that blocks prune's exclusive lock forever. Before every
+  forget, `restic unlock` removes stale locks only (never live ones).
+- **One writer per repository**: backup and forget/prune of plans sharing a repository take turns under a kernel lock;
+  the waiting one shows "Waiting for <plan> to finish with <repository>" and gives up after 3 h (couldn't start).
+
+## 36. A curated exclude preset ships with the app
+`Resources/excludes/macos-home.txt` (versioned in its header, a reason per entry, `$HOME`-relative patterns that restic
+expands) lists what a home folder holds that is cache, rebuildable or a cloud placeholder. A plan names the preset and
+may turn entries off (`presetDisabled`); restic reads the bundled file, or a filtered copy when entries are off, so
+improvements arrive with app updates. New plans whose source is a home folder get it; the earlier default excludes
+(CloudStorage, Mobile Documents, Biome) are entries of it. Verified against restic: `$HOME` and `*` expand, and nothing
+under an excluded folder is read.
+
+## 35. The app is a renderer: Status and Commands live in MacrestCore (amends 20)
+"Half coupled means coupled." Everything a front end shows is `Status`, pure functions in MacrestCore from config +
+the execution log + the live run files (`StatusInputs`, assembled by `StatusStore.load`): the status vocabulary
+(`Tone`, with label, meaning and glyph; no colours), `PlanHealth` and its text, freshness, overdue, halts, cleanup
+state, next run, snapshot counts, the live phase, and an `Overview` of it all. Everything it can ask for is
+`Commands`: back up now, stop, tests, initialize, clean up now, save and delete plans and repositories (with the
+Keychain-slot rules), snapshots, browse, check and restore through the broker, recording facts. Each goes through
+macrest-run where a secret, a file or the Keychain is involved.
+
+The app keeps only SwiftUI: views, `Tone` → `Color`, timers that move "now", and macOS integration that is the app's
+by nature (its own Login Items registration, notifications). `macrest-run status [--json]` prints the same `Overview`,
+and selfcheck asserts both agree for the demo store. selfcheck also fails if the app's sources mention SQLite, the run
+files, process spawning, the Keychain, restic or launchctl.
+
+## 34. Secrets are scrubbed from everything written (amends 24)
+macrest-run knows every secret value it resolved for a run: the password (or a password file's contents), each kind's
+credentials and every extra variable. Before anything is written (events, log chunks, live run files) each string in it
+has those values removed, raw, URL-encoded or JSON-escaped, as «redacted:NAME». URL userinfo and `NAME=value` for known
+credential variables are removed by pattern as well. A setup command's output comes before the secrets are read: when
+setup fails, the run reads them then (still once) so that output is scrubbed by value too; if they can't be read, the
+patterns still apply. JSON is scrubbed per string, never across its syntax. The CLI scrubs patterns again on output. Short values
+that aren't credential-named (`auto`, `64`) are left alone. The read interface for people and agents is the CLI
+(`macrest-run events`, `status`; docs/CLI.md); `history.sqlite` is "peek read-only, don't depend".
+
+## 33. The write-once log, as built (implements 13, 15, 16, 17)
+`history.sqlite` holds two tables and nothing else is a source of truth:
+- `intents` (id, at, plan, repository, type `scheduled`/`manual`, payload): a backup was wanted at T.
+- `events` (id, at, plan, repository, type, JSON payload): `attempt_started` (with app version and commit),
+  `attempt_finished` (status, message, log), `observation`, `run_stats`, `churn_mark`, `cleanup`.
+- `BEFORE UPDATE` and `BEFORE DELETE` triggers abort on both. WAL with `PERSIST_WAL`, so the `-wal`/`-shm` files stay
+  and a read-only connection can always open.
+
+Runs, health, halts, the cleanup counter, overdue and estimates are folds over these rows (`History.runs(starts:finishes:)`
+is pure; replay gives the same result). A run with no finish whose process is gone reads as interrupted.
+
+Only macrest-run writes. The app opens the file `SQLITE_OPEN_READONLY`; the facts it has (a restore or check it ran, a
+listing it saw) go to `macrest-run record` as JSON, which accepts only `attempt_started`, `attempt_finished` and
+`observation`. At launch the app runs `macrest-run record` with nothing, which creates the tables and converts an old
+database; until that finishes the log reads as unavailable, which suppresses overdue notices rather than raising them.
+
+Conversion: the old upserted `runs` table and this cycle's side tables (`observations`, `run_stats`, `churn_marks`,
+`cleanup_events`) become the equivalent events once, inside one transaction, and are renamed `<name>_legacy` (a further
+generation, if an older build recreated one, becomes `_legacy_2`, …). Nothing is dropped.
+
+Crash survival: a running attempt appends its log as `log_chunk` events (each phase change, every 10 s, and every
+64 KB), and the finish event still carries the whole log. A start with no finish whose process is gone and whose plan
+lock isn't held is computed as "Interrupted · runner exited without finishing (last phase: …)": a failure (orange, it
+counts toward halting), and its log is the chunks it had written.
+
+Growth: history is unbounded by design for now (run listings skip log text with `json_remove`). The intended answer is
+to roll to sealed, read-only yearly archive files (`history-2026.sqlite`, …), never deleting a row. Not built.
+
 ## Open
-Snapshot browser: make it more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
-Snapshots tab shows restic's raw `exit_error` JSON line under the real error; show only the human message.
-Retry/redelivery with failure classification; preconditions (path exists, AC power, network, time window);
-pre-start countdown toast with Postpone/Skip; hooks; native sleep assertion replacing `caffeinate`;
-`check-health` runner mode; signing, notarisation and bundling restic; licence; importing Backrest config.
-Existing user setup (`~/.config/backup/`) is the first acceptance test; macrest must stay general (no hardcoded B2/ZFS/1Password).
+Built since this list was first written, so no longer open: setup/teardown hooks (23, 25), the pre-start question
+(20), a native sleep assertion (the runner holds `idleSystemSleepDisabled` while it runs), the licence (BSD-2-Clause),
+local signing and an installer image, retry on its own for cleanup (32).
+
+Still open:
+- Snapshot browser: more macOS-native (Finder-like list/columns, file-type icons, Quick Look, drag-out restore).
+- The Snapshots tab can show restic's raw `exit_error` JSON under the real error; show only the human message.
+- Retry with failure classification for backups (today: halt after N, resume on a passing probe); more preconditions
+  (AC power, network type, time windows).
+- A `check-health` runner mode (scheduled `restic check`); the stalled-run watchdog (21); overrun projection.
+- Notarisation (needs a Developer ID), and optionally bundling restic.
+- Importing a Backrest config. Adopting snapshots from other hosts (parked: count for health, never prune, explicit).
+- History roll-over to sealed yearly archives (33).
+- The maintainer's own setup is the first acceptance test; macrest stays general (no hardcoded B2, ZFS or 1Password).

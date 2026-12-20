@@ -43,10 +43,15 @@ public enum Notifier {
         }
     }
 
-    public static func post(_ title: String, _ body: String) {
+    /// The plan a notification is about: clicking it opens macrest with that plan selected.
+    public static let openPlan = Notification.Name(Identity.bundleID + ".open-plan")
+    public static func plan(of r: UNNotificationResponse) -> String? { r.notification.request.content.userInfo["plan"] as? String }
+
+    public static func post(_ title: String, _ body: String, planID: String? = nil) {
         guard available else { return }
         let c = UNMutableNotificationContent()
         c.title = title; c.body = body; c.sound = .default
+        if let p = planID { c.userInfo = ["plan": p] }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 }

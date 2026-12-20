@@ -38,14 +38,14 @@ Everything user-facing (colour, wording, whether to alert) is derived from the d
 ## 3. Process model ✅
 
 ```
-launchd ──(calendar / interval / kickstart)──▶ macrest-run run <plan>   ← does the work, headless, then exits
+launchd ──(every minute)──▶ macrest-run tick ──(slot due)──▶ macrest-run run <plan> --intent <id>   ← does the work, headless, then exits
                                                    │  flock run/<plan>.lock      (one attempt per plan)
                                                    │  run/<plan>.json            (live progress, kqueue-watched)
                                                    ▼  history.sqlite             (durable record, WAL)
 macrest.app  ◀── distributed notification + kqueue ── observes, manages, never owns a run
 ```
 
-launchd owns the clock. The runner owns an attempt. The app only observes; "Back Up Now" is `launchctl kickstart`; Stop is
+launchd runs the tick; the tick owns the schedule (DECISIONS 20). The runner owns an attempt. The app only observes; "Back Up Now" starts `macrest-run run <plan>` directly; Stop is
 SIGTERM to the runner. An attempt is alive exactly while its process holds the plan's flock; the kernel releases the lock
 if the process dies, which is how crashes are detected without heartbeats.
 
@@ -63,7 +63,7 @@ Everything else is ephemeral or derived and must be rebuildable from those two:
 | Place | Why it is not "state" |
 |---|---|
 | `run/<plan>.json`, `run/<plan>.lock` | live progress of a running process; dies with it, ignored if the pid is dead |
-| LaunchAgent plists | generated from `config.json` (and the latest scheduled attempt) by `syncAgents`; never authoritative, regenerated at launch |
+| the background item | one static plist inside the app, registered once with SMAppService; its on/off is System Settings › Login Items |
 | Keychain items | secrets, referenced from config |
 | in-memory snapshot cache | a cache of the repository, rebuilt on demand |
 | `logs/<plan>.log` | launchd's stderr capture, for debugging only |
@@ -285,7 +285,7 @@ scheduled / running / complete / failed / cancelled / overdue / paused.
 
 | Piece | Status |
 |---|---|
-| One LaunchAgent per plan; calendar/interval schedules; Back Up Now; Stop | ✅ |
+| One background item (tick); calendar/interval schedules; sleep coalescing; Back Up Now; Stop | ✅ |
 | Per-plan flock; live status file; overrun notification | ✅ |
 | `history.sqlite` today: one **mutable** row per run, upserted at start and end, with the log stored on it; pruning (500 per plan / 90 days, keep latest success and failure). Replaced by the write-once schema below. | ✅ (to be replaced) |
 | Dead-pid → "Interrupted" at read time | ✅ |

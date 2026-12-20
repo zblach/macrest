@@ -136,6 +136,9 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var excludes: [String]
     /// Files of exclude patterns, referenced by path (not copied) and passed as --exclude-file.
     public var excludeFiles: [String]
+    /// A bundled exclude preset (`ExcludePreset`), by name, and the entries of it this plan turned off.
+    public var excludePreset: String?
+    public var presetDisabled: [String] = []
     public var schedule: Schedule
     public var retention: Retention
     public var enabled: Bool
@@ -163,7 +166,7 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, repositoryID, paths, excludes, excludeFiles, schedule, retention, enabled, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
+        case id, repositoryID, paths, excludes, excludeFiles, excludePreset, presetDisabled, schedule, retention, enabled, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
     }
     /// Configs from before repositories were objects embedded the destination (and, briefly, hooks) in the plan.
     enum LegacyKeys: String, CodingKey { case repo, setupCommand, setupTimeout, teardownCommand }
@@ -174,6 +177,8 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
         excludes = try c.decodeIfPresent([String].self, forKey: .excludes) ?? []
         excludeFiles = try c.decodeIfPresent([String].self, forKey: .excludeFiles) ?? []
+        excludePreset = try c.decodeIfPresent(String.self, forKey: .excludePreset)
+        presetDisabled = try c.decodeIfPresent([String].self, forKey: .presetDisabled) ?? []
         schedule = try c.decodeIfPresent(Schedule.self, forKey: .schedule) ?? Schedule(kind: .daily)
         retention = try c.decodeIfPresent(Retention.self, forKey: .retention) ?? Retention()
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
@@ -200,6 +205,8 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         var c = e.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id); try c.encode(repositoryID, forKey: .repositoryID)
         try c.encode(paths, forKey: .paths); try c.encode(excludes, forKey: .excludes); try c.encode(excludeFiles, forKey: .excludeFiles)
+        try c.encodeIfPresent(excludePreset, forKey: .excludePreset)
+        if !presetDisabled.isEmpty { try c.encode(presetDisabled, forKey: .presetDisabled) }
         try c.encode(schedule, forKey: .schedule); try c.encode(retention, forKey: .retention)
         try c.encode(enabled, forKey: .enabled); try c.encode(extraTags, forKey: .extraTags)
         try c.encodeIfPresent(expectedWithinHours, forKey: .expectedWithinHours)
@@ -338,6 +345,8 @@ public struct OperationRecord: Codable, Identifiable, Equatable {
     public var message: String = ""
     /// Process that owns this operation; lets readers detect a crashed run.
     public var pid: Int32?
+    /// The restic that ran it: "0.20.0 (/opt/homebrew/bin/restic)", from the attempt's start event.
+    public var restic: String?
     public init(kind: Kind, planID: String?, repoID: String, title: String) {
         self.kind = kind; self.planID = planID; self.repoID = repoID; self.title = title
     }

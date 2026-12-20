@@ -99,7 +99,7 @@ struct SecretSourceFields: View {
                     }
                 }
             }
-            .onAppear { if items.isEmpty { items = Keychain.existingItems() } }
+            .onAppear { if items.isEmpty { items = Commands.bundled().keychainItems() } }
         case .command:
             LabeledContent("Command") {
                 HStack {
@@ -204,10 +204,9 @@ struct PlanEditor: View {
         isNew = plan.id.isEmpty
         var plan = plan
         if plan.id.isEmpty {
-            // New backups: stay on the source's volume, and skip cloud folders whose files are often only
-            // placeholders (reading them makes macOS download them). Visible here, so they can be removed.
+            // New backups: stay on the source's volume. A home-folder source also gets the macOS home preset
+            // (caches, cloud placeholders, …), chosen when the sources are known; shown in Options, entry by entry.
             plan.oneFileSystem = true
-            if plan.excludes.isEmpty { plan.excludes = PlanEditor.defaultExcludes }
         }
         _plan = State(initialValue: plan)
         _pathsText = State(initialValue: plan.paths.joined(separator: "\n"))
@@ -217,20 +216,23 @@ struct PlanEditor: View {
         _overdueText = State(initialValue: plan.expectedWithinHours.map { String(Int($0)) } ?? "")
     }
 
-    static var defaultExcludes: [String] {
-        let h = NSHomeDirectory()
-        return [h + "/Library/CloudStorage", h + "/Library/Mobile Documents"]
+    /// Whether the person has set the preset themselves (then it's never chosen for them).
+    @State private var presetTouched = false
+    private static let homePreset = ExcludePreset.load(ExcludePreset.macOSHome)
+    /// The preset as it will be saved: for a new backup, suggested from its sources until set by hand.
+    private var effectivePreset: String? {
+        isNew && !presetTouched ? ExcludePreset.suggested(for: lines(pathsText)) : plan.excludePreset
     }
 
     private var idProblem: String? {
         if plan.id.isEmpty { return nil }
-        if !LaunchAgent.isValidID(plan.id) { return "Use letters, numbers, - and _ only." }
+        if !Plan.isValidID(plan.id) { return "Use letters, numbers, - and _ only." }
         if isNew && app.config.plans.contains(where: { $0.id == plan.id }) { return "A backup with this name exists." }
         return nil
     }
 
     private var valid: Bool {
-        LaunchAgent.isValidID(plan.id) && idProblem == nil && app.config.repository(plan.repositoryID) != nil
+        Plan.isValidID(plan.id) && idProblem == nil && app.config.repository(plan.repositoryID) != nil
             && !lines(pathsText).isEmpty && plan.schedule.isValid
     }
 
@@ -241,6 +243,7 @@ struct PlanEditor: View {
         // Either/or: only the chosen kind is kept.
         p.excludes = lines(excludesText)
         p.excludeFiles = lines(excludeFilesText)
+        p.excludePreset = effectivePreset
         p.extraTags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if let h = Double(overdueText.trimmingCharacters(in: .whitespaces)), h > 0 { p.expectedWithinHours = h } else { p.expectedWithinHours = nil }
         return p
@@ -330,6 +333,9 @@ struct PlanEditor: View {
         } options: {
             options
         } extraButtons: {
+            if case .failed(let m) = light.state, m.contains("macrest-run needs access to") {
+                Button("Open Files & Folders…") { NSWorkspace.shared.open(Privacy.filesAndFoldersURL) }
+            }
             if case .failed(let m) = light.state, m.contains(Privacy.fullDiskAccessHint) {
                 // The one-time fix, right where the test said so: add macrest-run to Full Disk Access.
                 Button("Open Privacy & Security…") { NSWorkspace.shared.open(Privacy.settingsURL) }
@@ -338,6 +344,14 @@ struct PlanEditor: View {
         }
         .onChange(of: inputsKey) { _, k in light.inputsChanged(k) }
         .onAppear { if DemoLaunch.autoTest { DispatchQueue.main.async { test() } } }
+        .alert(privacyAsk?.title ?? "", isPresented: Binding(get: { privacyAsk != nil && !askAnswered }, set: { if !$0 { askAnswered = true } })) {
+            Button(privacyAsk?.fullDiskAccess == true ? "Test" : "Continue") { askAnswered = true; runTest() }
+            Button("Open Settings…") {
+                askAnswered = true
+                NSWorkspace.shared.open(privacyAsk?.fullDiskAccess == true ? Privacy.settingsURL : Privacy.filesAndFoldersURL)
+            }
+            Button("Cancel", role: .cancel) { askAnswered = true }
+        } message: { Text(privacyAsk?.body ?? "") }
         .sheet(item: $repoSheet) { r in
             RepositoryEditor(repo: r) { saved in plan.repositoryID = saved.ref }.environmentObject(app)
         }
@@ -349,7 +363,16 @@ struct PlanEditor: View {
     }
 
     /// The plan's test: the runner's preflight on the edited plan (setup, destination, server, password, sources).
+    @State private var privacyAsk: Privacy.Ask?
+    @State private var askAnswered = false
     private func test() {
+        if privacyAsk == nil, let a = Privacy.ask(app.privacyDecision(assemble()), plan: plan.id.isEmpty ? "this backup" : plan.id) {
+            privacyAsk = a   // asked once per editing session; Continue runs the test
+            return
+        }
+        runTest()
+    }
+    private func runTest() {
         step = nil
         headsUps = []
         let key = inputsKey
@@ -369,6 +392,26 @@ struct PlanEditor: View {
             Toggle("Enabled", isOn: $plan.enabled)
             Toggle("Ask 5 minutes before scheduled runs", isOn: $plan.askFirst)
                 .help("A notification offers Run Now, Postpone 1 Hour or Skip. No answer means it runs.")
+            if let preset = Self.homePreset {
+                Toggle("Skip macOS home-folder clutter (preset v\(preset.version))", isOn: Binding(
+                    get: { effectivePreset == preset.name },
+                    set: { on in presetTouched = true; plan.excludePreset = on ? preset.name : nil }))
+                    .help("Caches, logs, iCloud and cloud-drive placeholders, Xcode build products and more: a list that ships with macrest and updates with it.")
+                if effectivePreset == preset.name {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(preset.entries, id: \.pattern) { e in
+                            Toggle(ExcludePreset.display(e.pattern), isOn: Binding(
+                                get: { !plan.presetDisabled.contains(e.pattern) },
+                                set: { on in
+                                    presetTouched = true; plan.excludePreset = preset.name
+                                    if on { plan.presetDisabled.removeAll { $0 == e.pattern } } else { plan.presetDisabled.append(e.pattern) }
+                                }))
+                                .font(.caption.monospaced()).help(e.reason)
+                        }
+                    }
+                    .padding(.leading, 20)
+                }
+            }
             labelled("Exclude", "restic patterns or paths, one per line (Heads-up › Exclude adds here).") {
                 TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 54)
             }
@@ -834,7 +877,7 @@ struct EnvVarRow: View {
                             }
                         }
                     }
-                    .onAppear { if items.isEmpty { items = Keychain.existingItems() } }
+                    .onAppear { if items.isEmpty { items = Commands.bundled().keychainItems() } }
                 case .none:
                     EmptyView()
                 }

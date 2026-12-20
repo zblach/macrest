@@ -1,0 +1,84 @@
+name: Release
+
+# Push a tag like v0.1.0: builds, tests, signs, packages the disk image, attests it, and publishes a GitHub Release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write       # create the release
+  id-token: write       # build provenance (Sigstore)
+  attestations: write
+
+jobs:
+  release:
+    runs-on: xcode-27   # arm64, Xcode 27 (actions/runner-images)
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # the build number is the commit count
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Tag matches the app version
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(grep -A0 -o 'CFBundleShortVersionString</key><string>[^<]*' scripts/build-app.sh | sed 's/.*<string>//')"
+          echo "tag $want, app $have"
+          test "$want" = "$have"
+
+      - name: Build and test
+        run: |
+          swift build -c release
+          swift run selfcheck
+          swift test
+
+      - name: Import signing identity
+        env:
+          P12: ${{ secrets.MACREST_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.MACREST_SIGNING_P12_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpw="$(uuidgen)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/id.p12"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/id.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" login.keychain-db
+          rm -f "$RUNNER_TEMP/id.p12"
+
+      - name: Build app and disk image
+        env:
+          MACREST_REQUIRE_SIGN: "1"   # never fall back to ad-hoc: privacy grants would reset on every update
+        run: |
+          scripts/build-app.sh
+          for b in build/macrest.app build/macrest.app/Contents/MacOS/macrest-run; do
+            if grep -q "Signature=adhoc" <<<"$(codesign -dv "$b" 2>&1)"; then echo "$b is signed ad-hoc" >&2; exit 1; fi
+          done
+          scripts/make-dmg.sh build/macrest.app "build/macrest-${GITHUB_REF_NAME#v}.dmg"
+          codesign --sign "macrest local signing" "build/macrest-${GITHUB_REF_NAME#v}.dmg"
+          codesign --verify --deep --strict build/macrest.app
+          (cd build && shasum -a 256 "macrest-${GITHUB_REF_NAME#v}.dmg" > SHA256SUMS)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: build/macrest-*.dmg
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "build/macrest-${GITHUB_REF_NAME#v}.dmg" build/SHA256SUMS \
+            --title "macrest ${GITHUB_REF_NAME#v}" --generate-notes
+
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true

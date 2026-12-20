@@ -123,8 +123,12 @@ public enum DemoSeed {
                 run(s, ago, dur: 0, .couldntStart, "Destination /Volumes/DEMO-USB/restic does not exist. Is /Volumes/DEMO-USB mounted?")
             } else if i == 17 {
                 run(s, ago, dur: 0, .skipped, "Skipped at the pre-start prompt")
-            } else if i == 4 {
-                run(s, ago, dur: 41, .success, added(i) + " · prune failed: unable to create lock in backend: repository is already locked")
+            } else if i == 0 {
+                // Backed up, but cleanup didn't finish (another process held the repository): pending, retried on its own.
+                run(s, ago, dur: 41, .success, RunMessage.compose(added(i), warnings: [
+                    RunMessage.cleanupPrefix + "repository locked by another process · retrying on its own", "11 files unreadable"]))
+                History.cleanup(CleanupEvent(planID: s.id, repoKey: s.repo.key, at: now.addingTimeInterval(-ago + 41), kind: .pending,
+                                             reason: "repository locked by another process"))
             } else {
                 run(s, ago, dur: Double(20 + (i * 7) % 40), .success, added(i))
             }
