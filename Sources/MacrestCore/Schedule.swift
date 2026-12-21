@@ -5,15 +5,13 @@ import Foundation
 /// pinned to the clock. StartInterval documents neither (its timer is believed to pause in sleep, so the cadence drifts).
 public struct Schedule: Codable, Equatable, Hashable {
     public enum Kind: String, Codable, CaseIterable, Identifiable {
-        case hourly, daily, monthly, interval
-        /// Older configs stored day-selection schedules as "weekly"; that is now just "daily" with days chosen.
-        public init(from decoder: Decoder) throws {
-            let raw = try decoder.singleValueContainer().decode(String.self)
-            self = raw == "weekly" ? .daily : (Kind(rawValue: raw) ?? .daily)
-        }
+        case manual, hourly, daily, weekly, monthly, interval, connected
         public var id: String { rawValue }
         public var label: String {
             switch self {
+            case .manual: return "Manual"
+            case .weekly: return "Weekly"
+            case .connected: return "When connected"
             case .hourly: return "Hourly"
             case .daily: return "Daily"
             case .monthly: return "Monthly"
@@ -23,6 +21,8 @@ public struct Schedule: Codable, Equatable, Hashable {
     }
 
     public var kind: Kind
+    public var minimumHours: Int?
+    public var isCalendar: Bool { kind != .manual && kind != .connected }
     public var hour: Int
     public var minute: Int
     /// 0 = Sunday … 6 = Saturday (launchd's Weekday).
@@ -43,7 +43,7 @@ public struct Schedule: Codable, Equatable, Hashable {
     public var isValid: Bool {
         (0..<60).contains(minute) && (0..<24).contains(hour) && (1...28).contains(day)
             && (kind != .interval || Self.intervalChoices.contains(intervalHours))
-            && (kind != .daily || !weekdays.isEmpty)
+            && (![.weekly, .daily].contains(kind) || !weekdays.isEmpty)
     }
 
     /// Hourly jobs run at a fixed minute within ±8 of the hour, chosen once per plan, so machines
@@ -56,7 +56,7 @@ public struct Schedule: Codable, Equatable, Hashable {
         case .hourly: return 3600
         case .daily: return 24 * 3600
         case .interval: return Double(intervalHours) * 3600
-        case .monthly: return nil
+        case .manual, .connected, .weekly, .monthly: return nil
         }
     }
 
@@ -65,8 +65,9 @@ public struct Schedule: Codable, Equatable, Hashable {
     /// Entries for launchd's StartCalendarInterval (empty for `.interval`).
     public var calendarIntervals: [[String: Int]] {
         switch kind {
+        case .manual, .connected: return []
         case .hourly: return [["Minute": minute]]
-        case .daily:
+        case .daily, .weekly:
             return runsEveryDay ? [["Hour": hour, "Minute": minute]]
                 : weekdays.sorted().map { ["Weekday": $0, "Hour": hour, "Minute": minute] }
         case .monthly: return [["Day": day, "Hour": hour, "Minute": minute]]
@@ -93,8 +94,10 @@ public struct Schedule: Codable, Equatable, Hashable {
     public var summary: String {
         let t = String(format: "%02d:%02d", hour, minute)
         switch kind {
+        case .manual: return "Manual"
+        case .connected: return "When connected"
         case .hourly: return "Every hour"
-        case .daily:
+        case .daily, .weekly:
             if runsEveryDay { return "Every day at \(t)" }
             return weekdays.sorted().map { Self.dayNames[$0 % 7] }.joined(separator: ", ") + " at \(t)"
         case .monthly: return "Monthly on day \(day) at \(t)"
@@ -107,8 +110,9 @@ extension Schedule {
     /// How long without a snapshot is reasonable before a backup on this schedule counts as overdue.
     public var expectedWindowHours: Double {
         switch kind {
+        case .manual, .connected: return 0
         case .hourly: return 3
-        case .daily:
+        case .daily, .weekly:
             // Longest gap between selected days, plus slack.
             let days = weekdays.sorted()
             guard days.count > 1 else { return 8 * 24 }

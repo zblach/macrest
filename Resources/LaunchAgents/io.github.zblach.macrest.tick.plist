@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- macrest's one background item (DECISIONS 20). Registered by the app with SMAppService; shown, and switched on or
-     off, in System Settings › General › Login Items. Every minute it runs `macrest-run tick`, which starts what is due. -->
+     off, in System Settings › General › Login Items. Sleeps between events and one-shot deadlines. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>io.github.zblach.macrest.tick</string>
   <key>BundleProgram</key><string>Contents/MacOS/macrest-run</string>
-  <key>ProgramArguments</key><array><string>macrest-run</string><string>tick</string></array>
-  <key>StartInterval</key><integer>60</integer>
+  <key>ProgramArguments</key><array><string>macrest-run</string><string>agent</string></array>
+  <key>KeepAlive</key><true/>
   <key>RunAtLoad</key><true/>
   <key>ProcessType</key><string>Background</string>
   <!-- backups the tick starts are their own process groups; never end them when the tick exits -->

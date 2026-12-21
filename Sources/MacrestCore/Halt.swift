@@ -38,20 +38,12 @@ public enum HaltPolicy {
     }
 }
 
-/// "Back Up Now" marker. launchd's kickstart can't pass arguments, so the app drops this ephemeral file first;
-/// a run that consumes it is manual: it ignores a halt and always reports its outcome.
-public enum ManualRun {
-    static func url(_ planID: String) -> URL { AppPaths.runDir.appendingPathComponent(planID + ".manual") }
-    public static func request(_ planID: String) { FileManager.default.createFile(atPath: url(planID).path, contents: nil) }
-    public static func cancel(_ planID: String) { try? FileManager.default.removeItem(at: url(planID)) }
-    /// True (once) if a manual run was requested.
-    public static func consume(_ planID: String) -> Bool { (try? FileManager.default.removeItem(at: url(planID))) != nil }
-}
-
 /// A run's message: the summary on the first line, warnings after it ("failed after success": the backup is done, a
 /// later step isn't). Warnings make the run an orange heads-up, never a failure (DECISIONS 32).
 public enum RunMessage {
     public static let cleanupPrefix = "Cleanup failed: "
+    /// Warnings about cleanup as that run saw it. Whether it is still outstanding is the log's to say.
+    public static let cleanupNotes = [cleanupPrefix, "retrying on its own", "Retention changed: ", "Retention is on hold: "]
     public static func compose(_ summary: String, warnings: [String]) -> String {
         warnings.isEmpty ? summary : summary + "\n" + warnings.joined(separator: " · ")
     }
@@ -66,7 +58,7 @@ public enum RunMessage {
 /// Cleanup (forget --prune) that failed after a successful backup is retried on its own by the repository's cleanup
 /// agent, not by the next backup (DECISIONS 32). History holds the facts: pending, attempt failed, done.
 public struct CleanupEvent: Equatable {
-    public enum Kind: String { case pending, failed, done }
+    public enum Kind: String { case pending, confirmed, failed, done, incomplete }
     public let planID: String
     public let repoKey: String
     public let at: Date
@@ -83,6 +75,7 @@ public enum CleanupState {
         public let since: Date
         public let failedAttempts: Int
         public let lastAt: Date
+        public var confirmed = false
         public let reason: String
     }
     /// Retry delays after each failed attempt: 1 h, 2 h, 4 h, 8 h, then every 12 h.
@@ -90,19 +83,26 @@ public enum CleanupState {
     public static let escalateAttempts = 5
     public static let escalateAge: TimeInterval = 3 * 86400
 
-    /// Plans with cleanup outstanding, from events (any order). A `done` clears everything before it.
+    /// Only replay work for the repository the plan still targets.
+    public static func pending(in config: Config) -> [Pending] {
+        History.projection().pending(in: config)
+    }
+
+    /// A partial backup suspends even previously queued cleanup until a complete backup clears it.
+    static func suspended(_ events: [CleanupEvent]) -> Bool {
+        events.last { $0.kind == .incomplete || $0.kind == .done }?.kind == .incomplete
+    }
+
     public static func pending(_ events: [CleanupEvent]) -> [Pending] {
-        var out: [Pending] = []
-        for (plan, evs) in Dictionary(grouping: events, by: \.planID) {
-            let sorted = evs.sorted { $0.at < $1.at }
-            guard let lastDone = sorted.lastIndex(where: { $0.kind == .done }).map({ $0 + 1 }) ?? Optional(0),
-                  lastDone < sorted.count else { continue }
-            let open = sorted[lastDone...]
-            guard let first = open.first(where: { $0.kind == .pending }) ?? open.first, let last = open.last else { continue }
-            out.append(Pending(planID: plan, since: first.at, failedAttempts: open.filter { $0.kind == .failed }.count,
-                               lastAt: last.at, reason: last.reason))
-        }
-        return out.sorted { $0.planID < $1.planID }
+        Dictionary(grouping: events, by: \.planID).compactMap { plan, events in
+            let sorted = events.sorted { $0.at < $1.at }
+            guard !suspended(sorted) else { return nil }
+            let start = sorted.lastIndex { $0.kind == .done }.map { $0 + 1 } ?? 0
+            let open = sorted[start...]
+            guard let first = open.first, let last = open.last else { return nil }
+            return Pending(planID: plan, since: first.at, failedAttempts: open.filter { $0.kind == .failed }.count,
+                           lastAt: last.at, confirmed: last.kind == .confirmed, reason: last.reason)
+        }.sorted { $0.planID < $1.planID }
     }
 
     /// When the next automatic attempt is due.
@@ -131,24 +131,38 @@ public final class RepoWriteLock {
 
     /// Waits (without blocking the main actor) until no other plan writes to `repo`. `waiting` is called with the
     /// holder's plan id while waiting. Throws PreflightError after `timeout`, CancellationError on Stop.
-    public static func acquire(_ repo: Repo, planID: String, timeout: TimeInterval = 3 * 3600, job: ResticJob? = nil,
+    /// `planName` is what a waiting plan is told; the lock itself is on the location.
+    public static func acquire(_ repo: Repo, planName: String, timeout: TimeInterval = 3 * 3600, job: ResticJob? = nil,
                                waiting: (String) -> Void = { _ in }) async throws -> RepoWriteLock {
         let (lockPath, holderPath) = paths(repo)
         let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { throw PreflightError("Cannot open the repository's write lock") }
-        let deadline = Date().addingTimeInterval(timeout)
-        var told = false
-        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            if job?.cancelled == true { close(fd); throw CancellationError() }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK else { close(fd); throw PreflightError("Cannot lock destination") }
             let holder = (try? String(contentsOfFile: holderPath, encoding: .utf8)) ?? "another backup"
-            if Date() > deadline {
-                close(fd)
-                throw PreflightError("Waited \(Int(timeout / 60)) min for \(holder) to finish with \(repo.displayName)")
+            guard timeout > 0 else { close(fd); throw PreflightError("\(repo.displayName) is busy with \(holder).") }
+            waiting(holder)
+            // The blocking syscall owns the descriptor. If cancellation or the deadline wins,
+            // the waiter releases its descriptor as soon as the kernel wakes it.
+            let (events, completion) = AsyncStream<Bool>.makeStream()
+            let timer = DispatchWorkItem { completion.finish() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+            job?.onCancel = { completion.finish() }
+            defer { timer.cancel(); job?.onCancel = nil }
+            DispatchQueue.global(qos: .utility).async {
+                let acquired = flock(fd, LOCK_EX) == 0
+                if case .terminated = completion.yield(acquired) { close(fd) }
+                completion.finish()
             }
-            if !told { waiting(holder); told = true }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            var iterator = events.makeAsyncIterator()
+            guard let acquired = await iterator.next() else {
+                if job?.cancelled == true || Task.isCancelled { throw CancellationError() }
+                throw PreflightError("\(repo.displayName) is busy with \(holder). Try again when it finishes.")
+            }
+            guard acquired else { close(fd); throw PreflightError("Cannot lock destination") }
+            if job?.cancelled == true { close(fd); throw CancellationError() }
         }
-        try? planID.write(toFile: holderPath, atomically: true, encoding: .utf8)
+        try? planName.write(toFile: holderPath, atomically: true, encoding: .utf8)
         return RepoWriteLock(fd)
     }
 }

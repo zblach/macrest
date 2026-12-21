@@ -2,7 +2,40 @@
 
 How a backup goes from "meant to happen" to "happened", what gets recorded, and how the UI derives what it shows.
 Rationale is in `DECISIONS.md` (entries 13 to 16; 15 supersedes the `missed`/`skipped`/`superseded` parts of 13 and 14, 16 refines the storage).
-This document is the reference.
+## State contract
+
+This contract takes precedence over the historical design notes below. Each row is
+an independent projection. The display may prioritize one row without changing another.
+
+| Scope | Transition | Evidence |
+|---|---|---|
+| Schedule generation, plan and destination | Idle → outstanding | First due slot. Later missed slots coalesce. |
+| Same obligation | Outstanding → satisfied | Saved snapshot for the request, successful covering backup or a qualifying observed snapshot. Later outages cannot reopen it. |
+| Same obligation | Outstanding → dismissed | Explicit skip or cancellation of that request. An unrelated manual cancellation leaves it outstanding. |
+| Attempt UUID | Started → preparing → copying → saved → finishing → ended | A saved snapshot is a commit point. A later stop or crash affects maintenance, never reverses the save. |
+| Same attempt | Started or copying → failed, cancelled or interrupted | Only before save. A subsequent holder of the plan lock cannot revive this attempt. Terminal outcomes are absorbing. |
+| Plan and destination | Unknown, missing, fresh or overdue | Last successful listing and time. Record listing failures separately. |
+| Maintenance | Pending → running → done, retry, suspended or awaiting approval | Incomplete copies suspend deletion. A later complete backup permits review again. |
+
+Retry deadlines and live phases describe work in progress. Neither is proof that
+a backup exists. A partial snapshot counts as saved with a warning. Only a complete
+copy permits retention. A failed history write must be visible to the caller.
+
+### Reading state
+
+`StatusInputs.state(plan)` projects a single `PlanState` for the current plan and
+destination. The scheduler and runner use its obligation, reservation deadline,
+failure count and coverage. The app and CLI add live progress, mounted volumes,
+cleanup and retention decisions to the same inputs. `Status.PlanSummary` is the
+serialized display row. Only events and configuration survive a restart.
+
+The next action uses a pending retry before the next calendar slot. A missing
+required volume defers a due retry until the volume returns. Progress must match
+the running attempt ID and worker PID. Three successive partial snapshots raise
+an attention warning until a complete snapshot arrives. They still satisfy the
+schedule and do not count toward a halt.
+
+## Historical design notes
 
 **Status key:** ✅ implemented today · 🟡 designed, not built · ⬜ not designed yet.
 
@@ -23,7 +56,7 @@ Everything user-facing (colour, wording, whether to alert) is derived from the d
 
 | Term | Meaning |
 |---|---|
-| **Plan** | What to back up, where to, when, and how long to keep it. One plan embeds one repository. |
+| **Plan** | What to back up, where to, when, and how long to keep it. Each backup references a shared destination. |
 | **Intent** | What we *wanted*: an immutable record "a backup of this plan was due at T" (a row in `intents`). Whether it is satisfied, and how late, is computed from the events, never stored on the intent (🟡). |
 | **Attempt** | A run: one try at satisfying the intent. An intent may take zero, one or many attempts. |
 | **Delay** | `now − due_since` of the intent that is still unsatisfied. Once closed, `closed_at − due_since` is how late it was. |
@@ -31,7 +64,7 @@ Everything user-facing (colour, wording, whether to alert) is derived from the d
 | **Class** | `transient` (waiting may fix it), `permanent` (needs the user), `deliberate` (we chose not to run: suspended, not mounted, metered network, user pressed Stop). |
 | **Window** | How old the newest matching snapshot may be before the data counts as unprotected. Defaults from the schedule (§8). |
 | **Phase** | Where a running attempt is: `preamble`, `execution`, `postamble`. |
-| **Outcome** | How an attempt ended: `succeeded`, `failed` (restic erred after takeoff), `couldnt_start` (setup or a preflight check failed; restic never ran), `cancelled` (you stopped it), `skipped`, `interrupted`. |
+| **Outcome** | How an attempt ended: `succeeded`, `failed` (restic erred after takeoff), `couldnt_start` (a preflight check failed; restic never ran), `cancelled` (you stopped it), `skipped`, `interrupted`. |
 | **Warning** | A problem that did not stop an attempt from succeeding, recorded as data on it. |
 | **Suspension** | A temporary, global "no backups" switch with an optional expiry (travel, a bad network). |
 
@@ -106,6 +139,27 @@ stateDiagram-v2
 
 ### 4.2 Three layers: wanted, happened, computed 🟡
 
+**Implemented today.** `Scheduler.obligation` replays scheduled claims, attempts and destination evidence.
+The tick, worker, app and CLI use the same calculation. The UI shows 20 recent operations. Replay uses full
+history, including older attempts. No automatic history deletion is enabled.
+
+| Current fact | Derived phase | Action |
+|---|---|---|
+| No scheduled claim | idle | Wait for the next slot |
+| Claim without a start | claimed | Allow two minutes for startup, then retry |
+| Active backup | running | Wait for completion |
+| Failed or interrupted attempt | retrying | Retry after 15 minutes |
+| Success or matching snapshot observed for the slot | satisfied | Wait for the next slot |
+| Explicit cancellation or skipped slot | dismissed | Do not retry that slot |
+
+Retries reuse the original claim. Later slots coalesce until a successful backup to that destination or a dismissal.
+An absent source or destination volume leaves the request pending without starting a failed attempt.
+Manual schedules ignore automatic claims. A schedule change establishes a new starting point for replay.
+The UI derives the earliest outstanding due time. A separate atomic retry reservation prevents overlapping
+ticks from repeatedly launching a worker. Live progress stays out of the durable state machine.
+
+**Target model for further reconciliation**
+
 | Layer | What it holds | Where |
 |---|---|---|
 | **Wanted** | intents: "a backup was due at T", written by a tick (or Run Now, or resume). Immutable. | `intents` table |
@@ -131,11 +185,12 @@ events, not edits to the intent.
 
 | Phase | Work | If it fails | Today |
 |---|---|---|---|
-| **preamble** | take the per-plan lock; validate the plan (exists, destination set, paths set, not restore-only, restic found); repository setup command (shared: first user runs it, last user tears down); preflight checks (path mounted, endpoint reachable, repo + secret valid, sources readable); preconditions (suspended, AC power, metered network, time window) | invalid config: `failed`. A failed setup or preflight check: **couldn't start** with its reason (DECISIONS 23). A deliberate reason (suspended, precondition, overlap): `skipped`. No snapshot attempted. | ✅ validate + lock, setup/teardown, preflight checks, couldn't start; 🟡 suspension, AC power, metered network, time window |
+| **preamble** | Take the plan lock, validate the plan, wait for the destination writer, check the mount, endpoint, credentials and sources | Invalid config fails. Destination problems prevent startup. A busy writer queues the backup. | ✅ validation, locks, preflight. 🟡 power and network policies |
 | **execution** | `restic backup --json …`, progress parsing. Exit 3 ("some files unreadable") counts as success with a warning. | `failed` | ✅ |
-| **postamble** | `forget --prune` per retention (scoped to `--tag plan:<id>`); optional post-backup check; notification | the attempt stays `succeeded`; the failure is a **warning**. A failed check also flags repository health. | ✅ forget/prune (noted in the message); 🟡 warnings as data, check |
+| **postamble** | `forget --prune` per retention (scoped to `--tag plan-id:<id>`, plus the pre-id name); optional post-backup check; notification | the attempt stays `succeeded`; the failure is a **warning**. A failed check also flags repository health. | ✅ forget/prune (noted in the message); 🟡 warnings as data, check |
 
-The phase split is also where hooks will attach later (pre-hook in the preamble, post-hook in the postamble).
+The writer lock covers the first destination probe through the final listing. Standalone cleanup has a separate
+live marker, removed after the writer is released. A backup started during cleanup waits before accessing storage.
 
 ## 6. Storage, events and warnings 🟡
 
@@ -237,14 +292,12 @@ An attempt that did not succeed records a **reason** and a **class**. The class 
 |---|---|---|
 | **transient** | network unreachable, DNS failure, repository locked, secret store temporarily locked, process vanished | next attempt per the backoff above |
 | **permanent** | restic not found, plan misconfigured, secret item missing, password wrong | no backoff; **red at once** ("Blocked: restic not found"), since waiting cannot fix it; notify once |
-| **deliberate** | suspended, metered network, user pressed Stop (a destination that is still missing after setup is a preflight failure: couldn't start, counts toward halting) | no backoff; quiet; the next tick or an event (resume, mount) is the next attempt |
+| **deliberate** | suspended, metered network, user pressed Stop (a destination that is missing at preflight is a preflight failure: couldn't start, counts toward halting) | no backoff; quiet; the next tick or an event (resume, mount) is the next attempt |
 
 - **Notifications dedupe on a signature** (`plan + phase + reason`): once per signature, with "failed 4 times in a row" in the
   detail line. A preamble failure repeating at every tick must not repeat the notification.
-- **Preflight** ✅ (DECISIONS 23): `macrest-run preflight <plan>` runs the preamble without restic (validate, setup, check the
-  destination, endpoint, repository and sources, teardown). Test Connection in the editor runs the same steps. Still to do:
-  running it on save and at launch (launch needs care: it would run every plan's setup command unasked), so a 3 AM
-  failure becomes a 2 PM warning and Keychain "Allow" prompts appear while someone is at the keyboard.
+- **Preflight** ✅ (DECISIONS 39). Test validates the destination, endpoint, credentials and sources. A destination
+  with legacy scripts is blocked until explicitly reviewed. Launch does not mount drives or resolve secrets.
 
 ## 10. What the UI shows
 
@@ -277,7 +330,7 @@ scheduled / running / complete / failed / cancelled / overdue / paused.
 5. An intent is satisfied only by an attempt that `succeeded` or by a matching snapshot observed in the repository.
 6. The runner holds the plan flock for exactly the span `started` → terminal.
 7. `reconcile()` twice in a row changes nothing the second time.
-8. Retention only ever forgets snapshots tagged `plan:<id>`.
+8. Retention only ever forgets snapshots tagged `plan-id:<id>` (or, from before ids, `plan:<old name>`).
 9. No `UPDATE` ever succeeds on any table (a selfcheck tries each one and expects an abort); `DELETE` succeeds only inside the prune.
 10. Nothing in the lifecycle code mentions restic (hygiene: the state machine must not care what the executed command is).
 
@@ -297,7 +350,7 @@ scheduled / running / complete / failed / cancelled / overdue / paused.
 | `reconcile()` incl. `launchctl print` diagnosis | 🟡 |
 | Backoff, classification, signature dedupe | 🟡 |
 | Suspension | 🟡 |
-| `preflight`, setup/teardown hooks (repository-owned, reference-counted across plans), couldn't start | ✅ |
+| Destination availability, preflight and legacy script review | ✅ |
 | Preconditions (mount, AC power, Low Power Mode, metered network, time window), `startOnMount` | ⬜ |
 | Pre-start countdown toast (Run now / Postpone / Skip) | ⬜ |
 | Native sleep assertion replacing `caffeinate`, separate prune cadence, repository `check` health | ⬜ |

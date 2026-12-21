@@ -63,20 +63,21 @@ public enum SecretSource: Codable, Equatable, Hashable {
 /// It owns everything about reaching the destination: location, password, backend credentials and the
 /// setup/teardown hooks (a pool that has to be mounted is a property of the destination, not of a plan).
 public struct Repo: Codable, Equatable, Hashable {
-    /// Stable identity that plans point at; survives edits to the location. Empty only for an unsaved repository.
+    /// Generated once (a UUID, DECISIONS 37) and never edited: what plans, history and Keychain slots are keyed on.
+    /// Empty only for an unsaved repository.
     public var id: String
+    /// What it was filed under before it had an id (location key, old id): older Keychain slots are still found there.
+    public var legacyKeys: [String] = []
     /// What the user calls it. Defaults to the location.
     public var name: String
+    public var volumeID: String?
     public var uri: String         // restic repository string: /path, sftp:..., s3:..., b2:..., rclone:...
     public var flags: [String]     // extra restic global flags, e.g. ["-o", "sftp.args=..."]
     public var password: SecretSource
     public var env: [String: SecretSource]
-    /// Shell command run before the preflight checks, e.g. `anylinuxfs mount …` (DECISIONS 23). Must be idempotent.
-    /// Reference-counted across runs that use this repository: only the first user runs it.
+    /// Legacy fields retained for review only. Never execute these commands.
     public var setupCommand: String
-    /// Seconds the setup command may take (a microVM boots, so generous).
     public var setupTimeout: Double
-    /// Shell command run when the last run using this repository ends, whatever the outcome.
     public var teardownCommand: String
     public static let defaultSetupTimeout: Double = 120
 
@@ -87,11 +88,13 @@ public struct Repo: Codable, Equatable, Hashable {
         self.setupCommand = setupCommand; self.setupTimeout = setupTimeout; self.teardownCommand = teardownCommand
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, uri, flags, password, env, setupCommand, setupTimeout, teardownCommand }
+    enum CodingKeys: String, CodingKey { case id, legacyKeys, name, uri, volumeID, flags, password, env, setupCommand, setupTimeout, teardownCommand }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        legacyKeys = try c.decodeIfPresent([String].self, forKey: .legacyKeys) ?? []
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        volumeID = try c.decodeIfPresent(String.self, forKey: .volumeID)
         uri = try c.decodeIfPresent(String.self, forKey: .uri) ?? ""
         flags = try c.decodeIfPresent([String].self, forKey: .flags) ?? []
         password = try c.decodeIfPresent(SecretSource.self, forKey: .password) ?? .stored
@@ -104,34 +107,57 @@ public struct Repo: Codable, Equatable, Hashable {
     /// The id plans use: the stored id, or (for one built in code or lifted from an old config) the location key.
     public var ref: String { id.isEmpty ? key : id }
     public var displayName: String { name.isEmpty ? uri : name }
+    /// The key for history rows and Keychain slots: the generated id (the location's key only before conversion).
+    public var ident: String { StableID.isValid(id) ? id : key }
+    /// Where a typed value may be: its own slot, then where an earlier build put it.
+    public var slotKeys: [String] { [ident] + legacyKeys.filter { $0 != ident } }
     /// macrest's own Keychain slots for this repository: values typed into macrest (`.stored`), never picked items.
     public var storedSlots: Set<String> {
         var s = Set<String>()
-        if password == .stored { s.insert(key + "/password") }
-        for (k, v) in env where v == .stored { s.insert(key + "/env/" + k) }
+        for k in slotKeys {
+            if password == .stored { s.insert(k + "/password") }
+            for (name, v) in env where v == .stored { s.insert(k + "/env/" + name) }
+        }
         return s
+    }
+    public static let reviewMessage = "Review this destination before use. Macrest no longer runs setup or teardown scripts."
+    public mutating func removeLegacyHooks() {
+        setupCommand = ""; teardownCommand = ""; setupTimeout = Self.defaultSetupTimeout
     }
     public var hasHooks: Bool {
         !setupCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Identity of the location itself. Keys the shared cache of snapshots, the Keychain slots for typed secrets
-    /// and history rows, so it must not change when the repository object is renamed.
+    /// The location itself, hashed. Not an identity: it names the shared physical thing, so the locks around it (one
+    /// writer, shared setup and teardown) hold even when two repositories here point at the same place.
     public var key: String {
         var u = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         while u.count > 1 && u.hasSuffix("/") { u.removeLast() }
+        if let volumeID, let root = MountedVolumes.root(u) { u = volumeID + u.dropFirst(root.count) }
         let digest = SHA256.hash(data: Data(u.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 }
 
 public struct Plan: Codable, Identifiable, Equatable, Hashable {
+    /// Generated once (a UUID, DECISIONS 37) and never edited: everything about the plan is keyed on it.
     public var id: String
+    /// What the user calls it. A label: it can change at any time and nothing is keyed on it.
+    public var name: String
+    /// The names earlier builds used as the key; snapshots tagged `plan:<name>` before ids still count as this plan's.
+    public var legacyNames: [String] = []
     /// The repository this plan backs up to (`Repo.ref`). Persisted; `repo` is filled in from the config.
     public var repositoryID: String
     /// The referenced repository, linked by `Config` (not saved with the plan).
     public var repo: Repo
+    public var volumeIDs: [String: String] = [:]
+    public var backupFlags: [String] = []
+    public var rotationID: String?
+    public var scheduleStart: Date?
+    public var selectedExclusions: [String]?
+    public var adoptionTags: [String]?
+    public var monitorsAge: Bool { schedule.isCalendar || expectedWithinHours != nil }
     public var paths: [String]
     public var excludes: [String]
     /// Files of exclude patterns, referenced by path (not copied) and passed as --exclude-file.
@@ -141,6 +167,8 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var presetDisabled: [String] = []
     public var schedule: Schedule
     public var retention: Retention
+    /// Keep every snapshot for now, whatever the rules say ("Keep all and pause retention").
+    public var retentionPaused = false
     public var enabled: Bool
     /// Extra tags put on new snapshots. When set, existing snapshots carrying all of them count towards
     /// freshness too, which is how a plan adopts backups made before macrest.
@@ -154,11 +182,11 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     /// Scheduled runs ask first (native notification: Run Now / Postpone 1 Hour / Skip); no answer means run.
     public var askFirst: Bool
 
-    public init(id: String = "", repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
+    public init(id: String = "", name: String? = nil, repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
                 enabled: Bool = true, extraTags: [String] = [],
                 expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false) {
-        self.id = id; self.repo = repo; self.repositoryID = repo.uri.isEmpty && repo.id.isEmpty ? "" : repo.ref
+        self.id = id; self.name = name ?? id; self.repo = repo; self.repositoryID = repo.uri.isEmpty && repo.id.isEmpty ? "" : repo.ref
         self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
         self.schedule = schedule; self.retention = retention; self.enabled = enabled
         self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
@@ -166,7 +194,8 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, repositoryID, paths, excludes, excludeFiles, excludePreset, presetDisabled, schedule, retention, enabled, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
+        case volumeIDs, backupFlags, rotationID, scheduleStart, selectedExclusions, adoptionTags
+        case id, name, legacyNames, repositoryID, paths, excludes, excludeFiles, excludePreset, presetDisabled, schedule, retention, retentionPaused, enabled, extraTags, expectedWithinHours, excludeCaches, oneFileSystem, askFirst
     }
     /// Configs from before repositories were objects embedded the destination (and, briefly, hooks) in the plan.
     enum LegacyKeys: String, CodingKey { case repo, setupCommand, setupTimeout, teardownCommand }
@@ -174,6 +203,14 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        legacyNames = try c.decodeIfPresent([String].self, forKey: .legacyNames) ?? []
+        volumeIDs = try c.decodeIfPresent([String: String].self, forKey: .volumeIDs) ?? [:]
+        backupFlags = try c.decodeIfPresent([String].self, forKey: .backupFlags) ?? []
+        rotationID = try c.decodeIfPresent(String.self, forKey: .rotationID)
+        scheduleStart = try c.decodeIfPresent(Date.self, forKey: .scheduleStart)
+        selectedExclusions = try c.decodeIfPresent([String].self, forKey: .selectedExclusions)
+        adoptionTags = try c.decodeIfPresent([String].self, forKey: .adoptionTags)
         paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
         excludes = try c.decodeIfPresent([String].self, forKey: .excludes) ?? []
         excludeFiles = try c.decodeIfPresent([String].self, forKey: .excludeFiles) ?? []
@@ -181,6 +218,7 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         presetDisabled = try c.decodeIfPresent([String].self, forKey: .presetDisabled) ?? []
         schedule = try c.decodeIfPresent(Schedule.self, forKey: .schedule) ?? Schedule(kind: .daily)
         retention = try c.decodeIfPresent(Retention.self, forKey: .retention) ?? Retention()
+        retentionPaused = try c.decodeIfPresent(Bool.self, forKey: .retentionPaused) ?? false
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         extraTags = try c.decodeIfPresent([String].self, forKey: .extraTags) ?? []
         expectedWithinHours = try c.decodeIfPresent(Double.self, forKey: .expectedWithinHours)
@@ -203,21 +241,49 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
 
     public func encode(to e: Encoder) throws {
         var c = e.container(keyedBy: CodingKeys.self)
-        try c.encode(id, forKey: .id); try c.encode(repositoryID, forKey: .repositoryID)
+        try c.encode(id, forKey: .id); try c.encode(name, forKey: .name)
+        if !legacyNames.isEmpty { try c.encode(legacyNames, forKey: .legacyNames) }
+        try c.encode(repositoryID, forKey: .repositoryID)
+        if !volumeIDs.isEmpty { try c.encode(volumeIDs, forKey: .volumeIDs) }
+        if !backupFlags.isEmpty { try c.encode(backupFlags, forKey: .backupFlags) }
+        try c.encodeIfPresent(rotationID, forKey: .rotationID)
+        try c.encodeIfPresent(scheduleStart, forKey: .scheduleStart)
+        try c.encodeIfPresent(selectedExclusions, forKey: .selectedExclusions)
+        try c.encodeIfPresent(adoptionTags, forKey: .adoptionTags)
         try c.encode(paths, forKey: .paths); try c.encode(excludes, forKey: .excludes); try c.encode(excludeFiles, forKey: .excludeFiles)
         try c.encodeIfPresent(excludePreset, forKey: .excludePreset)
         if !presetDisabled.isEmpty { try c.encode(presetDisabled, forKey: .presetDisabled) }
         try c.encode(schedule, forKey: .schedule); try c.encode(retention, forKey: .retention)
+        if retentionPaused { try c.encode(true, forKey: .retentionPaused) }
         try c.encode(enabled, forKey: .enabled); try c.encode(extraTags, forKey: .extraTags)
         try c.encodeIfPresent(expectedWithinHours, forKey: .expectedWithinHours)
         try c.encode(excludeCaches, forKey: .excludeCaches); try c.encode(oneFileSystem, forKey: .oneFileSystem)
         try c.encode(askFirst, forKey: .askFirst)
     }
 
-    /// Same tag convention as Backrest, so snapshots stay interchangeable.
-    public var tag: String { "plan:\(id)" }
-    /// Tags a snapshot must carry to count as this plan's.
-    public var matchTags: [String] { extraTags.isEmpty ? [tag] : extraTags }
+    /// Whether cleanup removes anything for this plan at all.
+    public var prunes: Bool { !retention.isEmpty && !retentionPaused }
+    public var retentionSummary: String { retentionPaused ? "Paused, keeping everything" : retention.summary }
+
+    /// The tag snapshots are matched by: the id, whatever the plan is called.
+    public var idTag: String { "plan-id:\(id)" }
+    /// Tags from before ids, matched only on snapshots that carry no `plan-id:` tag.
+    public var legacyTags: [String] { (StableID.isValid(id) ? [] : [id]).map { "plan:\($0)" } + legacyNames.map { "plan:\($0)" } }
+    /// The readable label new snapshots also get (Backrest's convention). Never matched on. nil when another plan's
+    /// pre-id snapshots are tagged that way, so its retention can't reach these. restic splits tags at commas.
+    public func labelTag(others: [Plan] = []) -> String? {
+        let t = "plan:" + name.replacingOccurrences(of: ",", with: " ")
+        return others.contains { $0.id != id && $0.legacyTags.contains(t) } ? nil : t
+    }
+
+    /// Whether a snapshot with these tags is this plan's: its id; or every one of the extra tags (how backups made
+    /// before macrest are adopted); or, on a snapshot from before ids, the plan's name back then.
+    public func owns(tags: [String]) -> Bool {
+        if tags.contains(idTag) { return true }
+        guard !tags.contains(where: { $0.hasPrefix("plan-id:") }) else { return false }
+        let adopt = adoptionTags ?? extraTags // preserve pre-migration matching of unowned snapshots
+        return (!adopt.isEmpty && adopt.allSatisfy(tags.contains)) || legacyTags.contains(where: tags.contains)
+    }
     public var freshnessHours: Double { expectedWithinHours ?? schedule.expectedWindowHours }
 }
 
@@ -226,9 +292,11 @@ public struct Config: Codable, Equatable {
     public var plans: [Plan] = [] { didSet { adoptPlanRepositories() } }
     /// Optional restic binary override (shared by the app and the headless runner).
     public var resticPath: String?
-    /// Set when config.json existed but could not be read (it was moved aside). Never saved. Nothing that deletes
-    /// state (LaunchAgents, Keychain slots) may act on a config that failed to load.
+    /// Set when config.json exists but could not be read (it is left where it is). Never saved. Nothing runs, saves or
+    /// deletes state (LaunchAgents, Keychain slots) on a config that failed to load.
     public var loadFailed = false
+    /// Why it failed to load, for the alert.
+    public var loadError: String?
     /// Repositories lifted from an old config whose plans disagreed on hooks (the first non-empty set was kept).
     public var legacyHookConflicts: [String] = []
     public init() {}
@@ -298,7 +366,7 @@ public struct Config: Codable, Equatable {
     public mutating func deleteRepository(_ ref: String, cascade: Bool) throws -> (plans: [String], slots: [String]) {
         guard let repo = repository(ref) else { return ([], []) }
         let users = plans(using: ref).map(\.id)
-        if !users.isEmpty && !cascade { throw DeleteRefusal.inUse(plans: users) }
+        if !users.isEmpty && !cascade { throw DeleteRefusal.inUse(plans: plans(using: ref).map(\.name)) }
         plans.removeAll { $0.repositoryID == ref }
         repositories.removeAll { $0.ref == ref }
         let stillUsed = repositories.reduce(into: Set<String>()) { $0.formUnion($1.storedSlots) }
@@ -328,6 +396,20 @@ public struct StoredSecrets: Equatable, Hashable, Codable {
     }
 }
 
+enum BackupNotice: String, CaseIterable, Codable {
+    case cleanupCancelled, historyUnavailable, finishingInterrupted, partialInterrupted, finishNotRecorded
+
+    var text: String {
+        switch self {
+        case .cleanupCancelled: return CopyText.get("notice.cleanupCancelled", "Cleanup cancelled")
+        case .historyUnavailable: return CopyText.get("notice.historyUnavailable", "History unavailable · cleanup skipped")
+        case .finishingInterrupted: return CopyText.get("notice.finishingInterrupted", "Finishing interrupted")
+        case .partialInterrupted: return CopyText.get("notice.partialInterrupted", "Partial backup · finishing interrupted")
+        case .finishNotRecorded: return CopyText.get("notice.finishNotRecorded", "Could not record completion in history")
+        }
+    }
+}
+
 public struct OperationRecord: Codable, Identifiable, Equatable {
     public enum Kind: String, Codable { case backup, forget, check, restore, initialize }
     /// `failed`: restic erred after takeoff (or the plan is invalid). `couldntStart`: setup or a preflight check failed,
@@ -342,9 +424,37 @@ public struct OperationRecord: Codable, Identifiable, Equatable {
     public var start = Date()
     public var end: Date?
     public var status: Status = .running
+    public var summary: String?
+    public var warnings: [String]?
+    public var cleanupWarning: Bool?
+    public var partial: Bool?
+    // Positional codes let readers translate known warnings while preserving arbitrary diagnostics.
+    var warningCodes: [String]?
+    var interruptedPhase: String?
+    mutating func interrupted(phase: String) {
+        interruptedPhase = phase
+        status = .failed
+        let label = BackupPhase(rawValue: phase)?.label ?? phase.lowercased()
+        message = phase.isEmpty ? CopyText.get("run.interrupted", "Interrupted · runner exited without finishing")
+            : CopyText.get("run.interruptedPhase", "Interrupted · runner exited without finishing (last phase: %@)", label)
+    }
+    mutating func savedWithWarning(_ summary: String, _ warning: BackupNotice) {
+        self.summary = summary
+        status = .success
+        warningCodes = (warningCodes ?? Array(repeating: "", count: warnings?.count ?? 0)) + [warning.rawValue]
+        warnings = (warnings ?? []) + [warning.text]
+        cleanupWarning = false
+        message = RunMessage.compose(summary, warnings: warnings ?? [])
+    }
+    public var accessIssue: AccessIssue?
+    public var parts: (summary: String, warnings: [String]) {
+        if let summary { return (summary, warnings ?? []) }
+        return RunMessage.split(message) // pre-structured history
+    }
     public var message: String = ""
     /// Process that owns this operation; lets readers detect a crashed run.
     public var pid: Int32?
+    public var intentID: Int64?
     /// The restic that ran it: "0.20.0 (/opt/homebrew/bin/restic)", from the attempt's start event.
     public var restic: String?
     public init(kind: Kind, planID: String?, repoID: String, title: String) {

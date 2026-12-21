@@ -61,7 +61,7 @@ public struct ExcludePreset: Equatable {
         let kept = p.entries.filter { !off.contains($0.pattern) }.map(\.pattern)
         let url = AppPaths.runDir.appendingPathComponent("preset-\(plan.id).txt")
         try? FileManager.default.createDirectory(at: AppPaths.runDir, withIntermediateDirectories: true)
-        guard (try? (kept.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)) != nil else { return p.url.path }
+        guard (try? (kept.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)) != nil else { return nil }
         return url.path
     }
 

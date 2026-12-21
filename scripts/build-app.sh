@@ -16,6 +16,7 @@ cp "$BIN/macrest" "$APP/Contents/MacOS/macrest"
 cp "$BIN/macrest-run" "$APP/Contents/MacOS/macrest-run"
 cp Resources/macrest.icns "$APP/Contents/Resources/macrest.icns"
 cp -R Resources/excludes "$APP/Contents/Resources/excludes"
+cp -R Resources/*.lproj "$APP/Contents/Resources/"
 # The one background item (SMAppService.agent), DECISIONS 20.
 mkdir -p "$APP/Contents/Library/LaunchAgents"
 cp Resources/LaunchAgents/io.github.zblach.macrest.tick.plist "$APP/Contents/Library/LaunchAgents/"
@@ -28,6 +29,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>io.github.zblach.macrest</string>
   <key>CFBundleIconFile</key><string>macrest</string>
   <key>CFBundleName</key><string>macrest</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>macrest</string>
   <key>CFBundleExecutable</key><string>macrest</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -69,8 +71,10 @@ else
   echo "         Run scripts/make-signing-identity.sh once to fix that." >&2
 fi
 # Sign the runner on its own with a fixed identifier: it is the binary TCC grants apply to.
-codesign --force --sign "${SIGN[@]}" --identifier io.github.zblach.macrest.run "$APP/Contents/MacOS/macrest-run"
-[[ -f "$APP/Contents/Resources/restic" ]] && codesign --force --sign "${SIGN[@]}" "$APP/Contents/Resources/restic"
-codesign --force --sign "${SIGN[@]}" "$APP"
+# Hardened runtime on everything: it ignores DYLD_* variables, so nothing can load code into the runner the Keychain
+# trusts. It doesn't change the designated requirement, so existing "Always Allow" grants stay.
+codesign --force --options runtime --sign "${SIGN[@]}" --identifier io.github.zblach.macrest.run "$APP/Contents/MacOS/macrest-run"
+[[ -f "$APP/Contents/Resources/restic" ]] && codesign --force --options runtime --sign "${SIGN[@]}" "$APP/Contents/Resources/restic"
+codesign --force --options runtime --sign "${SIGN[@]}" "$APP"
 echo "Built $APP — move it to /Applications and launch it once to install the schedules."
 echo "Backups run via $APP/Contents/MacOS/macrest-run; grant that binary Full Disk Access if you back up protected folders."

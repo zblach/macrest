@@ -43,14 +43,8 @@ public struct Commands: Sendable {
 
     /// Back Up Now: macrest-run, started directly, in its own process group (quitting the front end doesn't end it).
     public func backupNow(_ planID: String) throws {
-        ManualRun.request(planID)
-        do {
-            _ = try SpawnedProcess.launch(runner, ["run", planID], env: env, newProcessGroup: true,
-                                          outputFile: AppPaths.logs.appendingPathComponent(planID + ".log").path)
-        } catch {
-            ManualRun.cancel(planID)
-            throw error
-        }
+        _ = try SpawnedProcess.launch(runner, ["run", planID, "--manual"], env: env, newProcessGroup: true,
+                                      outputFile: AppPaths.logs.appendingPathComponent(planID + ".log").path)
     }
 
     /// "Clean Up Now": the repository's pending retention, ignoring the backoff.
@@ -60,9 +54,32 @@ public struct Commands: Sendable {
     }
 
     /// Stop: the runner ends restic's whole process group and records the run as cancelled.
-    public func stop(_ run: RunStatus) { kill(run.pid, SIGTERM) }
+    public func stop(_ run: RunStatus) {
+        guard RunFiles.active().contains(where: { $0.opID == run.opID && $0.pid == run.pid && $0.planID == run.planID }),
+              History.load(limit: .max).contains(where: { $0.id == run.opID && $0.pid == run.pid && $0.status == .running })
+        else { return }
+        kill(run.pid, SIGTERM)
+    }
 
     // MARK: tests (macrest-run, with its own access)
+
+    /// A previous denial can outlive the Settings change. Ask a fresh runner before showing advice.
+    public func privacyDecision(_ requirements: Privacy.Requirements, grants: Privacy.Grants) async -> Privacy.Decision {
+        guard !requirements.isEmpty else { return .ok }
+        var current = grants
+        if home == nil, let probe = try? SpawnedProcess.launch(runner, ["privacy-check"], env: env) {
+            switch await probe.wait() {
+            case 0: current.fullDiskAccess = true
+            case 1: current.fullDiskAccess = false
+            default: break
+            }
+        }
+        return Privacy.decide(requirements, current)
+    }
+
+    private static func deliver(_ lines: AsyncStream<String>, to line: (String) -> Void) async {
+        for await value in lines { line(value) }
+    }
 
     /// Runs macrest-run, feeding each stdout line to `line` on the caller's actor. Returns the exit status.
     public func runRunner(_ args: [String], env extra: [String: String], line: (String) -> Void) async throws -> Int32 {
@@ -70,35 +87,34 @@ public struct Commands: Sendable {
         var e = env
         for (k, v) in extra { e[k] = v }
         let sp = try SpawnedProcess.launch(runner, args, env: e)
-        let lines = Locked<[String]>([])
-        async let drained: Void = PipeLines.read(sp.stdout) { l in lines.with { $0.append(l) } }
-        async let errDrained: Void = PipeLines.read(sp.stderr) { _ in }
-        var delivered = 0
-        while true {
-            let batch = lines.with { Array($0[delivered...]) }
-            batch.forEach(line); delivered += batch.count
-            if sp.hasExited { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
-        await drained; await errDrained
-        lines.with { Array($0[delivered...]) }.forEach(line)
+        let (lines, stream) = AsyncStream<String>.makeStream()
+        async let drained: Void = PipeLines.read(sp.stdout) { stream.yield($0) }
+        async let errors: Void = PipeLines.read(sp.stderr) { _ in }
+        async let delivered: Void = Self.deliver(lines, to: line)
+        await drained
+        stream.finish()
+        await delivered
+        await errors
         return await sp.wait()
     }
 
     /// A plan's Test: `macrest-run preflight -` on the plan as edited. nil when it would start.
-    public func testPlan(_ plan: Plan, step: (String) -> Void, headsUp: (HeadsUp.Item) -> Void = { _ in }) async -> String? {
+    public func testPlan(_ plan: Plan, access: (AccessIssue?) -> Void = { _ in }, step: (String) -> Void, headsUp: (HeadsUp.Item) -> Void = { _ in }) async -> String? {
         guard let json = try? JSONEncoder().encode(plan) else { return "Could not encode the plan" }
         var last = ""
         let status: Int32
         do {
             status = try await runRunner(["preflight", "-"], env: ["MACREST_PLAN_JSON": String(decoding: json, as: UTF8.self)]) { line in
-                if let item = HeadsUp.decode(line) { headsUp(item); return }
-                last = line
-                if line.hasPrefix("Preflight · ") { step(line + "…") }
+                switch RunnerEvent.decode(line) {
+                case .finding(let item): headsUp(item)
+                case .phase(let phase): step(phase.label)
+                case .failure(let reason, let issue): last = reason; access(issue)
+                case .ready: last = ""
+                default: break
+                }
             }
         } catch { return error.localizedDescription }
         if status == 0 { return nil }
-        for prefix in ["Couldn’t start · ", "Invalid: "] where last.hasPrefix(prefix) { return String(last.dropFirst(prefix.count)) }
         return last.isEmpty ? "Preflight failed (exit \(status))" : last
     }
 
@@ -108,13 +124,13 @@ public struct Commands: Sendable {
         do {
             let e = try ResticBroker.request(repo: repo, stored: stored, base: [:])
             let status = try await runRunner(["test-repo", "-"], env: e) { line in
-                if let r = RepositoryTest.decode(line) { result = r } else if line.hasPrefix("Preflight · ") { step(line + "…") }
+                if let r = RepositoryTest.decode(line) { result = r } else if case .phase(let phase) = RunnerEvent.decode(line) { step(phase.label) }
             }
             return result ?? .failed("Test ended without a result (exit \(status))")
         } catch { return .failed(error.localizedDescription) }
     }
 
-    /// Creates the repository (macrest-run `init-repo`), with its setup run first.
+    /// Creates the repository (macrest-run `init-repo`).
     public func initRepository(_ repo: Repo, _ stored: StoredSecrets) async throws {
         var last = ""
         let e = try ResticBroker.request(repo: repo, stored: stored, base: [:])
@@ -127,12 +143,15 @@ public struct Commands: Sendable {
     /// Saves a repository: typed secrets go to its Keychain slots (an empty field keeps what is stored), slots no
     /// repository uses any more are dropped, every plan using it picks up the change, and the config is written.
     public func saveRepository(_ repo: Repo, stored: StoredSecrets, in config: inout Config) throws {
-        if repo.password == .stored, let pw = stored.password, !pw.isEmpty { try secret("set", repo.key + "/password", value: pw) }
+        if repo.password == .stored, let pw = stored.password, !pw.isEmpty { try secret("set", repo.ident + "/password", value: pw) }
         for (k, src) in repo.env where src == .stored {
-            if let v = stored.env[k], !v.isEmpty { try secret("set", repo.key + "/env/" + k, value: v) }
+            if let v = stored.env[k], !v.isEmpty { try secret("set", repo.ident + "/env/" + k, value: v) }
         }
         let old = config.repository(repo.ref)
         config.upsert(repo)
+        if let old = old, old.displayName != repo.displayName {
+            History.recordRename(.repository, id: repo.ref, from: old.displayName, to: repo.displayName)
+        }
         if let old = old {
             let inUse = config.repositories.reduce(into: Set<String>()) { $0.formUnion($1.storedSlots) }
             for slot in old.storedSlots.subtracting(inUse) { try? secret("delete", slot) }
@@ -143,10 +162,55 @@ public struct Commands: Sendable {
     /// Adds or replaces a plan. Returns whether it is new.
     @discardableResult
     public func savePlan(_ plan: Plan, in config: inout Config) -> Bool {
-        let isNew = !config.plans.contains { $0.id == plan.id }
-        if let i = config.plans.firstIndex(where: { $0.id == plan.id }) { config.plans[i] = plan } else { config.plans.append(plan) }
+        var plan = plan
+        if plan.id.isEmpty { plan.id = StableID.new() }
+        // An editor opened before the plan got its id still means that plan.
+        let i = config.plans.firstIndex { $0.id == plan.id } ?? config.plans.firstIndex { $0.legacyNames.contains(plan.id) }
+        if let i = i, config.plans[i].id != plan.id {
+            plan.id = config.plans[i].id; plan.legacyNames = config.plans[i].legacyNames; plan.repositoryID = config.plans[i].repositoryID
+        }
+        let isNew = i == nil
+        if isNew { plan.scheduleStart = Date() }
+        if let i, config.plans[i].schedule != plan.schedule || config.plans[i].enabled != plan.enabled || config.plans[i].repositoryID != plan.repositoryID {
+            plan.scheduleStart = Date()
+        }
+        if let i = i {
+            let was = config.plans[i].name
+            config.plans[i] = plan
+            if was != plan.name { History.recordRename(.plan, id: plan.id, from: was, to: plan.name) }
+        } else { config.plans.append(plan) }
         ConfigStore.save(config)
         return isNew
+    }
+
+    /// Save all rotation members together. Per-destination IDs own their own
+    /// observations, slot claims, retention approvals and restic tags.
+    public func saveRotation(_ draft: Plan, destinations: [String], in config: inout Config) {
+        let old = config.rotation(for: draft)
+        let members = config.rotationMembers(draft, destinations: destinations)
+        guard !members.isEmpty else { return }
+        for member in members {
+            if let previous = old.first(where: { $0.id == member.id }), previous.name != member.name {
+                History.recordRename(.plan, id: member.id, from: previous.name, to: member.name)
+            }
+        }
+        let ids = Set(old.map(\.id))
+        var plans = config.plans
+        let index = plans.firstIndex { ids.contains($0.id) } ?? plans.count
+        plans.removeAll { ids.contains($0.id) }
+        plans.insert(contentsOf: members, at: index)
+        config.plans = plans
+        ConfigStore.save(config)
+    }
+
+    /// The answer to a held removal. Confirm removes the snapshots that were listed (macrest-run starts cleanup when it
+    /// records it); keep pauses the plan's retention.
+    public func decideRetention(_ p: RetentionPreview, _ d: RetentionGuard.Decision, in config: inout Config) {
+        if d == .keep, let i = config.plans.firstIndex(where: { $0.id == p.planID }) {
+            config.plans[i].retentionPaused = true
+            ConfigStore.save(config)
+        }
+        History.recordRetentionDecision(p, d)
     }
 
     /// Removes a plan; its repository stays, and so does its history (the log is append-only).
@@ -205,11 +269,13 @@ public struct Commands: Sendable {
     /// Lists a repository's snapshots and records what it showed, for each plan on it and for the repository as a
     /// whole, so health and counts come from the log afterwards (DECISIONS 26).
     public func listSnapshots(_ repo: Repo, config: Config, hosts: [String]) async throws -> [Snapshot] {
-        let s = try await snapshots(repo, resticPath: config.resticPath)
-        var facts = config.plans.filter { $0.repo.key == repo.key }.map { FreshnessCheck.observation($0, snapshots: s, hosts: hosts) }
-        facts.append(SnapshotObservation(planID: Status.repoObservationKey(repo), repoKey: repo.key, at: Date(),
-                                         count: s.count, newest: s.map(\.time).max()))
-        facts.forEach(History.observe)
+        let s: [Snapshot]
+        do { s = try await snapshots(repo, resticPath: config.resticPath) }
+        catch {
+            History.listingFailed(repo, plans: config.plans)
+            throw error
+        }
+        History.observeListing(s, repo: repo, plans: config.plans, hosts: hosts)
         return s
     }
 
@@ -220,14 +286,9 @@ public struct Commands: Sendable {
     public func ls(_ repo: Repo, snapshot: String, path: String, resticPath: String?) async throws -> [Node] {
         try await restic(resticPath).ls(snapshot: snapshot, path: path, repo: repo)
     }
-    public func probe(_ repo: Repo, _ stored: StoredSecrets, resticPath: String?) async -> ProbeResult {
-        guard let r = try? restic(resticPath) else { return .failed("restic not found") }
-        return await r.probe(repo: repo, stored: stored)
-    }
-    public func check(_ repo: Repo, resticPath: String?, job: ResticJob) async throws {
-        try await restic(resticPath).check(repo: repo, job: job)
-    }
-    public func restore(_ repo: Repo, snapshot: String, includes: [String], target: String, resticPath: String?, job: ResticJob) async throws {
-        try await restic(resticPath).restore(snapshot: snapshot, includes: includes, target: target, repo: repo, job: job)
+    public func start(_ operation: RepositoryOperation, at repo: Repo) throws {
+        _ = try SpawnedProcess.launch(runner, ["operation", repo.ref], env: env,
+                                      input: try JSONEncoder().encode(operation), newProcessGroup: true,
+                                      outputFile: AppPaths.logs.appendingPathComponent("operations.log").path)
     }
 }

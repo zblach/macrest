@@ -1,11 +1,6 @@
 import Foundation
 
 extension Plan {
-    /// Valid plan IDs are safe in file names, file names and restic tags.
-    public static func isValidID(_ id: String) -> Bool {
-        !id.isEmpty && id.count <= 64 && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
-    }
-
     /// Why this copy of the app shouldn't own the background item, or nil if it's installed: a translocated copy (a
     /// random read-only mount that vanishes) or a build directory would leave schedules pointing at nothing.
     public static func installProblem(bundlePath: String,

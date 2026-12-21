@@ -1,8 +1,6 @@
 import Foundation
 
-/// One background item decides when backups run (DECISIONS 20, amended): macrest's bundled agent starts
-/// `macrest-run tick` every minute; the tick reads the config and the log, and starts what is due. There are no
-/// per-plan launchd jobs to generate, keep in step, or find modified.
+/// Reconcile on system and history events or the next one-shot deadline.
 public enum Scheduler {
     public static let agentLabel = Identity.bundleID + ".tick"
     public static let plistName = agentLabel + ".plist"
@@ -10,6 +8,60 @@ public enum Scheduler {
     public static let lookback: TimeInterval = 35 * 86400
     /// With nothing in the log yet, only slots this recent count (a new plan doesn't catch up on its past).
     public static let freshStart: TimeInterval = 120
+
+    /// A slot claim only reserves work. A completed backup to the same destination satisfies it.
+    public struct Obligation: Equatable, Codable {
+        public enum Phase: String, Codable { case idle, claimed, running, retrying, satisfied, dismissed }
+        public let phase: Phase
+        public var intentID: Int64?
+        public var dueSince: Date?
+        public var retryAt: Date?
+    }
+
+    public static let retryInterval: TimeInterval = 15 * 60
+
+    /// Pure replay. Multiple outstanding slots need one backup, with the oldest due time retained.
+    public static func obligation(_ plan: Plan, intents: [History.Intent], history: [OperationRecord],
+                                  observation: SnapshotObservation? = nil) -> Obligation {
+        let runs = history.filter { $0.kind == .backup && $0.planID == plan.id && $0.repoID == plan.repo.ident }
+            .sorted { $0.start > $1.start }
+        return replay(plan, intents: intents, runs: runs, observation: observation)
+    }
+
+    /// PlanState already has the destination's backups in reverse chronological order.
+    static func replay(_ plan: Plan, intents: [History.Intent], runs: [OperationRecord],
+                       observation: SnapshotObservation?) -> Obligation {
+        guard plan.enabled, plan.schedule.kind != .manual else { return Obligation(phase: .idle) }
+        let slots = intents.filter {
+            $0.at >= (plan.scheduleStart ?? .distantPast) &&
+            $0.planID == plan.id && $0.repoKey == plan.repo.ident && ($0.type == "scheduled" || $0.type == "skipped")
+        }.sorted { $0.id < $1.id }
+        guard let latest = slots.last else { return Obligation(phase: .idle) }
+        guard latest.type == "scheduled" else { return Obligation(phase: .dismissed) }
+        if let observation, observation.planID == plan.id, observation.repoKey == plan.repo.ident,
+           let newest = observation.coveredThrough, let slot = latest.slot,
+           observation.at >= latest.at, newest >= slot, newest <= observation.at {
+            return Obligation(phase: .satisfied)
+        }
+        let terminal = runs.first { $0.status == .success ||
+            ($0.intentID == latest.id && [.cancelled, .skipped].contains($0.status)) }
+        if let terminal, terminal.intentID == latest.id || terminal.start >= latest.at {
+            return Obligation(phase: terminal.status == .success ? .satisfied : .dismissed)
+        }
+        let cutoff = terminal?.start ?? .distantPast
+        let dismissed = slots.last(where: { $0.type == "skipped" })?.id ?? 0
+        let due = slots.first { $0.type == "scheduled" && $0.id > dismissed && $0.at > cutoff }?.due ?? latest.due
+        if runs.contains(where: { $0.status == .running }) {
+            return Obligation(phase: .running, intentID: latest.id, dueSince: due)
+        }
+        if let attempt = runs.first(where: { $0.intentID == latest.id ||
+            ($0.start >= latest.at && [.failed, .couldntStart].contains($0.status)) }) {
+            return Obligation(phase: .retrying, intentID: latest.id, dueSince: due,
+                              retryAt: (attempt.end ?? attempt.start).addingTimeInterval(retryInterval))
+        }
+        return Obligation(phase: .claimed, intentID: latest.id, dueSince: due,
+                          retryAt: latest.at.addingTimeInterval(freshStart))
+    }
 
     /// Slot times in (after, through], oldest first.
     public static func slots(_ s: Schedule, after from: Date, through to: Date, calendar: Calendar = .current) -> [Date] {
@@ -35,7 +87,7 @@ public enum Scheduler {
     /// The slot whose pre-start question is due now (askFirst plans, `PreStartPrompt.lead` before the slot), unless it
     /// was asked already.
     public static func promptDue(_ plan: Plan, asked: Set<Date>, now: Date, calendar: Calendar = .current) -> Date? {
-        guard plan.enabled, plan.askFirst, plan.schedule.isValid,
+        guard plan.enabled, plan.schedule.isCalendar, plan.askFirst, plan.schedule.isValid,
               let n = plan.schedule.next(after: now, calendar: calendar), n.timeIntervalSince(now) <= PreStartPrompt.lead,
               !asked.contains(n) else { return nil }
         return n
@@ -48,8 +100,9 @@ public enum Scheduler {
     /// slot early (and covers it); Postpone holds the slot for `PreStartPrompt.postponeBy`; Skip records it skipped.
     public static func decide(_ plan: Plan, covered: Date?, lastAttempt: Date?, now: Date,
                               answers: [Date: PreStartPrompt.Answer] = [:], calendar: Calendar = .current) -> Decision {
-        guard plan.enabled, plan.schedule.isValid else { return Decision() }
-        let since = max(covered ?? lastAttempt ?? now.addingTimeInterval(-freshStart), now.addingTimeInterval(-lookback))
+        guard plan.enabled, plan.schedule.isCalendar, plan.schedule.isValid else { return Decision() }
+        let baseline = [covered, lastAttempt, plan.scheduleStart].compactMap { $0 }.max()
+        let since = max(baseline ?? now.addingTimeInterval(-freshStart), now.addingTimeInterval(-lookback))
         let due = slots(plan.schedule, after: since, through: now, calendar: calendar)
         guard let last = due.last else {
             // Run Now, ahead of the slot
@@ -78,9 +131,9 @@ public enum Scheduler {
         }
     }
     /// Why this copy of the app can't own scheduling right now (empty: it can).
-    public static func blockers(configLoadFailed: Bool, demo: Bool, bundlePath: String) -> [String] {
+    public static func blockers(configLoadFailed: Bool, configError: String? = nil, demo: Bool, bundlePath: String) -> [String] {
         if configLoadFailed {
-            return ["config.json could not be read and was moved to config.json.bak. Schedules are untouched, and changes are not saved until it is fixed."]
+            return ["config.json can't be read" + (configError.map { ": \($0)" } ?? "") + ". No backups run and nothing is saved until it is fixed."]
         }
         if demo { return ["Demo data (MACREST_HOME is set): scheduling is inactive and the background item is untouched."] }
         if !bundlePath.hasSuffix(".app") { return ["Not running from a built .app bundle, so scheduling is inactive. Build with scripts/build-app.sh."] }
@@ -94,7 +147,7 @@ public enum Scheduler {
     public static func recordObserved(_ st: State) {
         var d: [String: String] = ["state": st.isOn ? "on" : "off"]
         if !st.isOn { d["reason"] = st.text }
-        let last = History.events(type: "scheduler").last.flatMap { try? JSONSerialization.jsonObject(with: Data($0.payload.utf8)) as? [String: String] }
+        let last = History.projection().scheduler.flatMap { try? JSONSerialization.jsonObject(with: Data($0.payload.utf8)) as? [String: String] }
         guard last != d, let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]) else { return }
         History.append(events: [History.Event(at: Date(), planID: nil, repoKey: "", type: "scheduler", payload: String(decoding: data, as: UTF8.self))])
     }
@@ -136,47 +189,105 @@ public enum Scheduler {
 
     @discardableResult
     static func launchctl(_ args: [String]) -> Int32 {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return -1 }
-        p.waitUntilExit()
-        return p.terminationStatus
+        guard let c = try? SpawnedProcess.capture("/bin/launchctl", args, timeout: 30), !c.timedOut else { return -1 }
+        return c.status
+    }
+
+    static func canStartOnConnection(_ plan: Plan, connected: Date, lastSuccess: Date?) -> Bool {
+        guard let lastSuccess else { return true }
+        return connected.timeIntervalSince(lastSuccess) >= Double(max(0, plan.schedule.minimumHours ?? 24)) * 3600
     }
 
     // MARK: the tick
 
-    /// One tick: records intents for due slots (one per plan and slot, so overlapping ticks can't double-start) and
-    /// starts each claimed run detached; starts a pending cleanup whose backoff has passed. Reads no secrets.
-    public static func tick(now: Date = Date(), runner: String, start: (String, [String]) -> Void) {
+    /// Reconcile once. Only outstanding deadlines require a timer. Volume changes, completion,
+    /// wake and edits arrive separately, even if there is no next deadline.
+    @discardableResult
+    public static func tick(now: Date = Date(), runner: String, volumes: MountedVolumes = .current(), start: (String, [String]) -> Void) -> Date? {
+        var deadline: Date?
+        func arm(_ date: Date?) {
+            if let date, date > now { deadline = min(deadline ?? date, date) }
+        }
         History.ensureExists()
-        if ProcessInfo.processInfo.environment["MACREST_HOME"] == nil { removeLegacyAgents() }
         let config = ConfigStore.load()
-        guard !config.loadFailed else { return }
-        let attempts = History.load()
-        for plan in config.plans {
-            let last = attempts.first { $0.planID == plan.id }?.start
-            let answers = History.promptAnswers(planID: plan.id)
-            // The question, 5 minutes ahead: asked once per slot; the app shows it and records the answer.
-            if let slot = promptDue(plan, asked: History.promptsAsked(planID: plan.id), now: now) {
-                History.append(events: [History.Event(at: now, planID: plan.id, repoKey: plan.repo.key, type: "prompt_asked",
-                                                      payload: "{\"slot\":\(slot.timeIntervalSince1970)}")])
-                PreStartPrompt.post(planID: plan.id, slot: slot, minutes: max(1, Int((slot.timeIntervalSince(now) / 60).rounded())))
+        guard !config.loadFailed else { return nil }
+        let projection = History.projection()
+        var inputs = StatusInputs(config: config, projection: projection, intents: History.intents(), now: now)
+        inputs.volumes = volumes
+        for plan in config.plans where plan.enabled && !plan.repo.hasHooks && plan.schedule.kind != .manual && plan.schedule.isValid {
+            let state = inputs.state(plan)
+            let available = state.missingVolume == nil
+            let lastSuccess = state.lastSuccess.map { $0.end ?? $0.start }
+            var connectedAt: Date?
+            if plan.schedule.kind == .connected {
+                guard plan.usesVolume else { continue }
+                let prior = projection.availability[plan.id]?[plan.repo.ident].flatMap { $0.at >= (plan.scheduleStart ?? .distantPast) ? $0 : nil }
+                let payload = available ? #"{"online":true}"# : #"{"online":false}"#
+                if prior.flatMap({ History.dict($0.payload)["online"] as? Bool }) != available {
+                    History.append(events: [History.Event(at: now, planID: plan.id, repoKey: plan.repo.ident,
+                                                        type: "availability", payload: payload)])
+                    if available { connectedAt = now }
+                } else if available { connectedAt = prior?.at }
             }
-            let d = decide(plan, covered: History.lastCoveredSlot(planID: plan.id), lastAttempt: last, now: now, answers: answers)
-            if !d.skipped.isEmpty { History.skipSlots(planID: plan.id, repoKey: plan.repo.key, d.skipped, reason: "missed while asleep or off") }
-            if let s = d.skippedAtPrompt { History.skipSlots(planID: plan.id, repoKey: plan.repo.key, [s], reason: "skipped at the pre-start question") }
-            if let slot = d.run, let intent = History.claimSlot(planID: plan.id, repoKey: plan.repo.key, slot: slot) {
-                start(runner, ["run", plan.id, "--intent", String(intent)])
+            // While outstanding, new slots are already covered. Never replace the original due time.
+            if let id = state.obligation.intentID {
+                if available, let retry = state.obligation.retryAt {
+                    if retry > now { arm(retry) }
+                    else {
+                        if History.claimRetry(plan, intent: id, now: now) {
+                            start(runner, ["run", plan.id, "--intent", String(id)])
+                        }
+                        arm(now.addingTimeInterval(retryInterval))
+                    }
+                }
+                continue
+            }
+            guard !state.running else { continue }
+            let covered = state.coveredSlot
+            if plan.schedule.kind == .connected {
+                guard let edge = connectedAt, edge > (covered ?? .distantPast),
+                      canStartOnConnection(plan, connected: edge, lastSuccess: lastSuccess),
+                      let id = History.claimSlot(planID: plan.id, repoKey: plan.repo.ident, slot: edge, now: now) else { continue }
+                start(runner, ["run", plan.id, "--intent", String(id)])
+                arm(now.addingTimeInterval(freshStart))
+                continue
+            }
+            let last = [lastSuccess, state.verifiedThrough].compactMap { $0 }.max()
+            let answers = projection.answers[plan.id] ?? [:]
+            if let next = plan.schedule.next(after: now) {
+                arm(next)
+                if plan.askFirst && available { arm(next.addingTimeInterval(-PreStartPrompt.lead)) }
+            }
+            if let slot = answers.filter({ $0.value == .postpone && $0.key <= now }).keys.max() {
+                arm(slot.addingTimeInterval(PreStartPrompt.postponeBy))
+            }
+            // The question, 5 minutes ahead: asked once per slot; the app shows it and records the answer.
+            if available, let slot = promptDue(plan, asked: projection.asked[plan.id] ?? [], now: now) {
+                History.append(events: [History.Event(at: now, planID: plan.id, repoKey: plan.repo.ident, type: "prompt_asked",
+                                                      payload: "{\"slot\":\(slot.timeIntervalSince1970)}")])
+                PreStartPrompt.post(planID: plan.id, name: plan.displayTitle, slot: slot, minutes: max(1, Int((slot.timeIntervalSince(now) / 60).rounded())))
+            }
+            let d = decide(plan, covered: covered, lastAttempt: last, now: now, answers: answers)
+            if let s = d.skippedAtPrompt {
+                History.skipSlots(planID: plan.id, repoKey: plan.repo.ident, [s], reason: "skipped at the pre-start question", now: now)
+            }
+            if let slot = d.run,
+               let id = History.claimSlot(planID: plan.id, repoKey: plan.repo.ident, slot: slot, due: d.skipped.first, now: now), available {
+                start(runner, ["run", plan.id, "--intent", String(id)])
+                arm(now.addingTimeInterval(freshStart))
             }
         }
         // Cleanup that failed after a backup retries here, on its own backoff (DECISIONS 32).
         var repos = Set<String>()
-        for p in CleanupState.pending(History.cleanupEvents()) where CleanupState.nextAttempt(p) <= now {
-            if let plan = config.plans.first(where: { $0.id == p.planID }), repos.insert(plan.repositoryID).inserted {
-                start(runner, ["cleanup", plan.repositoryID])
+        let active = RunFiles.activeCleanups()
+        for p in projection.pending(in: config) {
+            let next = CleanupState.nextAttempt(p)
+            if next > now { arm(next); continue }
+            if let plan = config.plans.first(where: { $0.id == p.planID && !$0.repo.hasHooks }), volumes.resolve(plan.repo.uri, id: plan.repo.volumeID) != nil, repos.insert(plan.repositoryID).inserted {
+                if !active.contains(plan.repo.key) { start(runner, ["cleanup", plan.repositoryID]) }
+                arm(now.addingTimeInterval(retryInterval))
             }
         }
+        return deadline
     }
 }

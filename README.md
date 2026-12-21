@@ -14,21 +14,33 @@ where you set them up, check on them, browse snapshots and restore. Inspired by
 
 ## What it does
 
-- **Repositories and backups.** A *repository* is a restic repository: where snapshots go, its password and
-  credentials, and optional setup/teardown commands. A *backup* (plan) is what to back up, when, and what to keep,
-  into one repository. Several backups can share a repository.
-- **Scheduling.** One background item runs every minute and starts what is due, whether or not the app is open. It
+- **Backups and destinations.** Choose **New Backup** (⌘N), add folders, pick a destination and set a schedule.
+  Create or connect storage in the same flow. Each backup has its own retention rules. Several backups can
+  share one destination and its credentials. Open **Destinations** to manage connections or browse snapshots
+  without creating a backup.
+- **Scheduling.** One background agent responds to system events and sets a timer for the next deadline, even when the app is closed. It
   appears in System Settings › General › Login Items; switch it off there and macrest shows that scheduling is off.
-  Missed while the Mac slept? One run on wake, not a pile of them.
-- **Preflight.** Before restic starts, macrest checks the destination, the server, the password and that the sources
-  are readable. A failed check means the backup *couldn't start*, with the reason, instead of failing halfway.
-  Setup and teardown commands (for example, mounting a ZFS pool or a network share) run around it, once per
-  repository even when several backups use it.
+  Missed slots collapse into one outstanding backup per destination. A successful manual backup also clears it.
+  **Manual** leaves automatic runs off. You can still set a reminder based on snapshot age.
+- **When connected** watches for source and destination drives mounting under `/Volumes`.
+  Drives already available when the agent starts count as connected. The default minimum interval is 24 hours.
+  Save existing sources and destinations with
+  the intended drives attached to capture their local volume UUIDs. Without a UUID, matching uses mount paths.
+- **Add Rotation Destination** links backups with shared sources and scheduling. Each destination has its own
+  sidebar entry, history, health and retention decisions. If both drives are available and due, both run.
+- **Exclusions** groups opt-in suggestions, tagged caches, patterns and pattern files. Review exclusions before
+  saving. Cloud folders can contain local documents. Advanced backup arguments affect only the copy operation.
+- **Preflight.** Before copying files, macrest asks restic to open the destination and checks that the sources
+  are readable. A failed check shows why the backup *couldn't start*.
+  Mount drives and network shares outside macrest. Destinations with old setup or teardown scripts are blocked
+  until you review them in **Destinations → Edit**. Verify the location, confirm removal of the scripts and save.
+  Credential commands such as `op read` remain supported.
+- **Shared cleanup.** While macrest removes old snapshots, a new backup to that destination waits before opening it.
 - **Privacy grants.** Backing up your home folder (or anything above it) needs Full Disk Access for `macrest-run`.
   A single protected folder (Documents, Desktop, Downloads, iCloud Drive, an external disk) needs only macOS's one-time
   prompt, which macrest shows during Test, never in the middle of a scheduled backup.
 - **Progress you can read.** What restic is doing (scanning, checking unchanged files, uploading), how much is new,
-  and an estimate from the previous runs and the FSEvents journal.
+  and an estimate based on previous runs.
 - **Failures that fix themselves stay quiet.** A backup that worked but couldn't clean up shows a heads-up and retries
   on its own; a plan that keeps failing halts and resumes when its checks pass again.
 - **Secrets stay in macrest-run.** Passwords and keys come from the Keychain, 1Password (`op read`), `pass`, a file,
@@ -66,7 +78,7 @@ gh attestation verify macrest-0.1.0.dmg -R <owner>/macrest
 
 `SHA256SUMS` is attached to each release as well. **About macrest** shows the version, build and commit.
 
-Requirements: macOS 14 or later on Apple silicon (release builds are arm64), restic 0.16 or later.
+Requirements: macOS 14 or later on Apple silicon (release builds are arm64), restic 0.17.1 or later.
 
 ## Build from source
 

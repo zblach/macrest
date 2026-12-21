@@ -41,14 +41,7 @@ public enum DemoSeed {
                          schedule: Schedule(kind: .daily, hour: 3, minute: 30, weekdays: [1, 3, 5]))
         let running = Plan(id: "demo-running", repo: Repo(id: "demo-running", name: "Demo media (local)", uri: dir + "/repos/running", password: pw), paths: ["/tmp/demo-src/media"],
                            schedule: Schedule(kind: .daily, hour: 1, minute: 0))
-        // A pool behind a setup command (DECISIONS 23). The "mounter" is a stub in the demo dir, never the real
-        // anylinuxfs: mount reports a missing pool, so preflight stops and the run couldn't start.
-        let mounter = bin + "/demo-mount"
-        try? "#!/bin/sh\n# macrest demo stub: stands in for a mount helper\ncase \"$1\" in\n  mount) echo \"zpool demo-tank: no such pool (is the disk attached?)\" >&2; exit 1 ;;\n  *) exit 0 ;;\nesac\n"
-            .write(toFile: mounter, atomically: true, encoding: .utf8)
-        chmod(mounter, 0o755)
-        let poolRepo = Repo(id: "demo-pool", name: "Demo pool", uri: "/Volumes/DEMO-POOL/restic", password: pw,
-                            setupCommand: "\(mounter) mount demo-tank", setupTimeout: 90, teardownCommand: "\(mounter) unmount demo-tank")
+        let poolRepo = Repo(id: "demo-pool", name: "Demo pool", uri: "/Volumes/DEMO-POOL/restic", password: pw)
         let pool = Plan(id: "demo-pool", repo: poolRepo, paths: ["/tmp/demo-src/projects"], schedule: Schedule(kind: .daily, hour: 4, minute: 0))
 
         var cfg = Config()
@@ -68,12 +61,13 @@ public enum DemoSeed {
         try? FileManager.default.createDirectory(atPath: dir + "/repos/fresh", withIntermediateDirectories: true)
         cfg.upsert(Repo(id: "demo-fresh", name: "Demo fresh folder", uri: dir + "/repos/fresh", password: pw))
         ConfigStore.save(cfg)
+        StableIdentity.convert()  // ids, as a real first start gives them; the rows below are filed by name and read by id
         History.ensureExists()
 
         let now = Date()
         func run(_ plan: Plan, _ ago: TimeInterval, dur: TimeInterval, _ status: OperationRecord.Status,
                  _ msg: String, stderr: String = "") {
-            var r = OperationRecord(kind: .backup, planID: plan.id, repoID: plan.repo.key, title: plan.id)
+            var r = OperationRecord(kind: .backup, planID: plan.id, repoID: plan.repo.ident, title: plan.id)
             r.start = now.addingTimeInterval(-ago)
             r.end = r.start.addingTimeInterval(dur)
             r.status = status
@@ -127,7 +121,7 @@ public enum DemoSeed {
                 // Backed up, but cleanup didn't finish (another process held the repository): pending, retried on its own.
                 run(s, ago, dur: 41, .success, RunMessage.compose(added(i), warnings: [
                     RunMessage.cleanupPrefix + "repository locked by another process · retrying on its own", "11 files unreadable"]))
-                History.cleanup(CleanupEvent(planID: s.id, repoKey: s.repo.key, at: now.addingTimeInterval(-ago + 41), kind: .pending,
+                History.cleanup(CleanupEvent(planID: s.id, repoKey: s.repo.ident, at: now.addingTimeInterval(-ago + 41), kind: .pending,
                                              reason: "repository locked by another process"))
             } else {
                 run(s, ago, dur: Double(20 + (i * 7) % 40), .success, added(i))
@@ -153,16 +147,16 @@ public enum DemoSeed {
         for d in stride(from: 13, through: 0, by: -1) { run(dd, Double(d) * day + 3 * hour, dur: 14, .success, added(d)) }
 
         // What the last runs recorded about the repositories (the app's health and counts read these, not the repos).
-        History.observe(SnapshotObservation(planID: dd.id, repoKey: dd.repo.key, at: now.addingTimeInterval(-3 * hour + 20),
+        History.observe(SnapshotObservation(planID: dd.id, repoKey: dd.repo.ident, at: now.addingTimeInterval(-3 * hour + 20),
                                             count: 17, newest: now.addingTimeInterval(-3 * hour)))
-        History.observe(SnapshotObservation(planID: p.id, repoKey: p.repo.key, at: now.addingTimeInterval(-7 * min + 200),
+        History.observe(SnapshotObservation(planID: p.id, repoKey: p.repo.ident, at: now.addingTimeInterval(-7 * min + 200),
                                             count: 48, newest: now.addingTimeInterval(-7 * min + 190)))
 
         // demo-scheduled: enabled, never run -> the blue "Scheduled" card with its next run time (no history rows).
 
-        // demo-pool: healthy nights, then last night's setup couldn't find the pool.
+        // demo-pool: healthy nights, then last night's drive was disconnected.
         for d in stride(from: 6, through: 1, by: -1) { run(pool, Double(d) * day + 10 * hour, dur: 300, .success, added(d)) }
-        run(pool, 10 * hour, dur: 2, .couldntStart, "Setup failed (exit 1): zpool demo-tank: no such pool (is the disk attached?)")
+        run(pool, 10 * hour, dur: 2, .couldntStart, "DEMO-POOL is not mounted")
 
         // demo-running: a few healthy nights, then a backup in progress right now.
         for d in stride(from: 5, through: 0, by: -1) { run(running, Double(d) * day + 23 * hour, dur: 600, .success, added(d)) }
@@ -172,23 +166,24 @@ public enum DemoSeed {
             sleeper.arguments = ["14400"]
             if (try? sleeper.run()) != nil {
                 let pid = sleeper.processIdentifier
-                var r = OperationRecord(kind: .backup, planID: running.id, repoID: running.repo.key, title: running.id)
-                r.start = now.addingTimeInterval(-7 * min)
+                var r = OperationRecord(kind: .backup, planID: running.id, repoID: running.repo.ident, title: running.id)
+                r.start = Date()
                 r.pid = pid
                 History.append(r)
                 var prog = BackupProgress()
+                prog.phase = .scanning
                 prog.percent = 0.42; prog.filesDone = 5_130; prog.totalFiles = 12_200
                 prog.bytesDone = 3_100_000_000; prog.totalBytes = 7_400_000_000; prog.secondsRemaining = 540
-                RunFiles.write(RunStatus(opID: r.id, planID: running.id, pid: pid, start: r.start, progress: prog))
+                RunFiles.write(RunStatus(opID: r.id, planID: ConfigStore.load().plan(matching: running.id)?.id ?? running.id, pid: pid, start: r.start, progress: prog))
             }
         }
 
         // A restore and a check from the UI, so Activity has other kinds of rows.
-        var chk = OperationRecord(kind: .check, planID: nil, repoID: b2.key, title: "demo-cloud")
+        var chk = OperationRecord(kind: .check, planID: nil, repoID: b2.ident, title: "demo-cloud")
         chk.start = now.addingTimeInterval(-2 * day); chk.end = chk.start.addingTimeInterval(95)
         chk.status = .success; chk.message = "Repository is healthy"
         History.append(chk)
-        var rs = OperationRecord(kind: .restore, planID: nil, repoID: ssd.key, title: "3fa81c2e")
+        var rs = OperationRecord(kind: .restore, planID: nil, repoID: ssd.ident, title: "3fa81c2e")
         rs.start = now.addingTimeInterval(-5 * day); rs.end = rs.start.addingTimeInterval(7)
         rs.status = .failed; rs.message = "Fatal: cannot create target /Volumes/DEMO-USB/restore: permission denied"
         History.append(rs)

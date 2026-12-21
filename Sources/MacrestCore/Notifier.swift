@@ -22,10 +22,10 @@ public enum Notifier {
         UNUserNotificationCenter.current().setNotificationCategories([cat])
     }
 
-    public static func postPrompt(planID: String, token: String, minutes: Int) {
+    public static func postPrompt(plan name: String, token: String, minutes: Int) {
         guard available else { return }
         let c = UNMutableNotificationContent()
-        c.title = "Backup of “\(planID)” starts in \(minutes) minutes"
+        c.title = "Backup of “\(name)” starts in \(minutes) minutes"
         c.body = "Run now, postpone an hour, or skip this one. No answer means it runs."
         c.categoryIdentifier = PreStartPrompt.category
         c.userInfo = ["token": token]

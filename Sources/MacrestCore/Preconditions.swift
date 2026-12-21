@@ -7,7 +7,8 @@ public enum Preconditions {
     /// - a dead network/VM-backed mount (NFS, anylinuxfs) blocks every stat forever, so the probe runs in a child
     ///   process with a deadline. A hung child is abandoned; the runner moves on and can still exit.
     public static func destinationProblem(_ repo: Repo, timeout: TimeInterval = 5) async -> String? {
-        let path = (repo.uri as NSString).expandingTildeInPath
+        guard let uri = try? repo.mountedURI() else { return "Destination \(repo.displayName) is not mounted." }
+        let path = (uri as NSString).expandingTildeInPath
         guard path.hasPrefix("/Volumes/") else { return nil }
         let volume = "/Volumes/" + (path.dropFirst("/Volumes/".count).split(separator: "/").first.map(String.init) ?? "")
         switch await mountPoint(of: path, timeout: timeout) {
@@ -24,26 +25,17 @@ public enum Preconditions {
 
     /// `df -P <path>` in a child process; the last column of its data line is the mount point.
     static func mountPoint(of path: String, timeout: TimeInterval) async -> Probe {
+        // Off the cooperative pool: capture blocks this thread until df answers or the deadline passes.
         await withCheckedContinuation { (cont: CheckedContinuation<Probe, Never>) in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/df")
-            p.arguments = ["-P", path]
-            let out = Pipe()
-            p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-            let done = Locked(false)
-            @Sendable func finish(_ r: Probe) {
-                if done.with({ d -> Bool in defer { d = true }; return d }) { return }
-                cont.resume(returning: r)
-            }
-            p.terminationHandler = { proc in
-                let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                guard proc.terminationStatus == 0, let m = parseDF(text) else { return finish(.missing) }
-                finish(.mountedAt(m))
-            }
-            do { try p.run() } catch { return finish(.missing) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if p.isRunning { kill(p.processIdentifier, SIGKILL) }  // may not die if stuck in the kernel; we don't wait
-                finish(.timedOut)
+            DispatchQueue.global().async {
+                guard let c = try? SpawnedProcess.capture("/bin/df", ["-P", "--", path], timeout: timeout) else {
+                    return cont.resume(returning: .missing)
+                }
+                if c.timedOut { return cont.resume(returning: .timedOut) }
+                guard c.status == 0, let m = parseDF(String(decoding: c.stdout, as: UTF8.self)) else {
+                    return cont.resume(returning: .missing)
+                }
+                cont.resume(returning: .mountedAt(m))
             }
         }
     }

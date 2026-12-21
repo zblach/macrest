@@ -1,116 +1,57 @@
 import Foundation
 
-/// The operation a front end is running in its own process (restore, check: backups always run in macrest-run).
-public struct ActiveOp {
-    public var record: OperationRecord
-    public let job: ResticJob
-    public var progress: BackupProgress?
-}
+/// The caller supplies only the saved destination ID. Its connection, credentials
+/// and executable are resolved by the worker from the current configuration.
+public enum RepositoryOperation: Codable {
+    case check
+    case restore(snapshot: String, includes: [String], target: String)
 
-/// What the front end is doing right now.
-///
-///     idle ──start──▶ running ──finish──▶ idle
-///                        │
-///                        └─stop requested─▶ stopping ──process exits──▶ idle
-public enum RunState {
-    case idle
-    case running(ActiveOp)
-    case stopping(ActiveOp)
+    public static func cancel(_ id: UUID) {
+        DistributedNotificationCenter.default().postNotificationName(cancelName, object: id.uuidString,
+                                                                     userInfo: nil, deliverImmediately: true)
+    }
+    private static let cancelName = Notification.Name(Identity.bundleID + ".cancel-operation")
 
-    public var active: ActiveOp? {
+    @MainActor public func execute(destination: String) async -> Int32 {
+        let config = ConfigStore.load()
+        guard let repo = config.repository(destination) else { return 2 }
+        var record: OperationRecord
         switch self {
-        case .idle: return nil
-        case .running(let a), .stopping(let a): return a
+        case .check:
+            record = OperationRecord(kind: .check, planID: nil, repoID: repo.ident, title: repo.displayName)
+        case .restore(let snapshot, _, _):
+            record = OperationRecord(kind: .restore, planID: nil, repoID: repo.ident, title: String(snapshot.prefix(8)))
         }
-    }
-    public var isIdle: Bool { if case .idle = self { return true } else { return false } }
-    public var isStopping: Bool { if case .stopping = self { return true } else { return false } }
-}
-
-/// Restores and checks asked for from a front end, one at a time, each recorded in the log as it starts and ends
-/// (through macrest-run when the front end can't write it, DECISIONS 33).
-@MainActor
-public final class Operations {
-    public private(set) var state: RunState = .idle { didSet { onChange?() } }
-    public var onChange: (() -> Void)?
-
-    private struct Spec {
-        var kind: OperationRecord.Kind
-        var repoID: String
-        var title: String
-        var work: (ResticJob) async throws -> String
-    }
-    private var queue: [Spec] = []
-    private var draining = false
-
-    public init() {}
-
-    public func check(_ repo: Repo, title: String, commands: Commands, resticPath: String?) {
-        guard commands.resticAvailable(resticPath) else { return Self.recordFailure(.check, repoID: repo.key, title: title, error: Self.noRestic) }
-        enqueue(Spec(kind: .check, repoID: repo.key, title: title) { job in
-            try await commands.check(repo, resticPath: resticPath, job: job)
-            return "Repository is healthy"
-        })
-    }
-
-    public func restore(_ repo: Repo, snapshot: Snapshot, includes: [String], target: String, commands: Commands, resticPath: String?) {
-        guard commands.resticAvailable(resticPath) else {
-            return Self.recordFailure(.restore, repoID: repo.key, title: snapshot.shortId, error: Self.noRestic)
-        }
-        enqueue(Spec(kind: .restore, repoID: repo.key, title: snapshot.shortId) { job in
-            try await commands.restore(repo, snapshot: snapshot.id, includes: includes, target: target, resticPath: resticPath, job: job)
-            return "Restored to \(target)"
-        })
-    }
-
-    public func cancelCurrent() {
-        guard case .running(let a) = state else { return }
-        state = .stopping(a)
-        a.job.cancel()
-    }
-
-    private static let noRestic = ResticError(message: "restic not found. Run `brew install restic` or set its path in Settings.")
-
-    private func enqueue(_ spec: Spec) {
-        queue.append(spec)
-        guard !draining else { return }
-        draining = true
-        Task {
-            while !queue.isEmpty { await execute(queue.removeFirst()) }
-            draining = false
-        }
-    }
-
-    private func execute(_ s: Spec) async {
-        var rec = OperationRecord(kind: s.kind, planID: nil, repoID: s.repoID, title: s.title)
-        rec.pid = getpid()
-        History.append(rec)
         let job = ResticJob()
-        state = .running(ActiveOp(record: rec, job: job, progress: nil))
+        let center = DistributedNotificationCenter.default()
+        let token = center.addObserver(forName: Self.cancelName, object: record.id.uuidString, queue: .main) { _ in job.cancel() }
+        defer { center.removeObserver(token) }
+        record.pid = getpid()
+        History.append(record)
         do {
-            rec.message = try await s.work(job)
-            rec.status = .success
+            guard !repo.hasHooks else { throw PreflightError(Repo.reviewMessage) }
+            guard let bin = Restic.locate(override: config.resticPath) else { throw PreflightError("restic not found") }
+            let writer = try await RepoWriteLock.acquire(repo, planName: record.kind.rawValue, job: job)
+            defer { withExtendedLifetime(writer) {} }
+            let restic = try await BackupRunner.resolved(bin, repo)
+            switch self {
+            case .check:
+                try await restic.check(repo: repo, job: job)
+                record.message = "Repository is healthy"
+            case .restore(let snapshot, let includes, let target):
+                try await restic.restore(snapshot: snapshot, includes: includes, target: target, repo: repo, job: job)
+                record.message = "Restored to \(target)"
+            }
+            record.status = .success
         } catch {
-            if job.cancelled || error is CancellationError {
-                rec.status = .cancelled
-                rec.message = "Cancelled"
-            } else {
-                rec.status = .failed
-                rec.message = error.localizedDescription
-                Notifier.post("\(s.kind.rawValue.capitalized) failed: \(s.title)", rec.message.split(separator: "\n").first.map(String.init) ?? rec.message)
+            record.status = job.cancelled || error is CancellationError ? .cancelled : .failed
+            record.message = Scrubber.current.scrub(error.localizedDescription)
+            if record.status == .failed {
+                Notifier.post("\(record.kind.rawValue.capitalized) failed: \(record.title)", Preflight.firstLine(record.message))
             }
         }
-        rec.end = Date()
-        History.append(rec)
-        state = .idle
-    }
-
-    static func recordFailure(_ kind: OperationRecord.Kind, repoID: String, title: String, error: Error) {
-        var rec = OperationRecord(kind: kind, planID: nil, repoID: repoID, title: title)
-        rec.status = .failed
-        rec.message = error.localizedDescription
-        rec.end = Date()
-        History.append(rec)
-        Notifier.post("\(kind.rawValue.capitalized) failed: \(title)", rec.message.split(separator: "\n").first.map(String.init) ?? rec.message)
+        record.end = Date()
+        History.append(record)
+        return record.status == .success ? 0 : 1
     }
 }

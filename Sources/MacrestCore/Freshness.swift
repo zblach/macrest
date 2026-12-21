@@ -15,8 +15,7 @@ public enum FreshnessCheck {
     /// `hosts`: names that count as this install (`HostIdentity.all`); nil or empty matches any host.
     public static func matches(_ plan: Plan, _ s: Snapshot, hosts: [String]?) -> Bool {
         if let h = hosts, !h.isEmpty, !h.contains(s.hostname) { return false }
-        let tags = s.tags ?? []
-        return plan.matchTags.allSatisfy { tags.contains($0) }
+        return plan.owns(tags: s.tags ?? [])
     }
 
     public static func latest(for plan: Plan, in snapshots: [Snapshot], hosts: [String]?) -> Snapshot? {
@@ -26,27 +25,18 @@ public enum FreshnessCheck {
     /// From the newest matching snapshot time alone (as recorded in the execution log).
     public static func evaluate(_ plan: Plan, newest: Date?, now: Date = Date()) -> Freshness {
         guard let t = newest else { return .missing }
-        let deadline = t.addingTimeInterval(plan.freshnessHours * 3600)
+        let deadline = plan.monitorsAge ? t.addingTimeInterval(plan.freshnessHours * 3600) : .distantFuture
         return now <= deadline ? .fresh(snapshot: t, deadline: deadline) : .stale(snapshot: t, deadline: deadline)
     }
 
     /// What a snapshot listing says about one plan, as a fact for the log.
     public static func observation(_ plan: Plan, snapshots: [Snapshot], hosts: [String]?, at: Date = Date()) -> SnapshotObservation {
         let mine = snapshots.filter { matches(plan, $0, hosts: hosts) }
-        return SnapshotObservation(planID: plan.id, repoKey: plan.repo.key, at: at, count: mine.count, newest: mine.map(\.time).max())
-    }
-
-    /// Newest known matching snapshot, from the log only: the latest observation, or a later successful backup
-    /// (which always ends with a new snapshot). No repository access.
-    public static func newestKnown(_ plan: Plan, observation: SnapshotObservation?, history: [OperationRecord]) -> Date? {
-        let lastSuccess = history.first { $0.planID == plan.id && $0.kind == .backup && $0.status == .success }.flatMap { $0.end }
-        return [observation?.newest, lastSuccess].compactMap { $0 }.max()
+        return SnapshotObservation(planID: plan.id, repoKey: plan.repo.ident, at: at, count: mine.count, newest: mine.map(\.time).max())
     }
 
     public static func evaluate(_ plan: Plan, snapshots: [Snapshot], now: Date = Date(), hosts: [String]? = nil) -> Freshness {
-        guard let s = latest(for: plan, in: snapshots, hosts: hosts) else { return .missing }
-        let deadline = s.time.addingTimeInterval(plan.freshnessHours * 3600)
-        return now <= deadline ? .fresh(snapshot: s.time, deadline: deadline) : .stale(snapshot: s.time, deadline: deadline)
+        evaluate(plan, newest: latest(for: plan, in: snapshots, hosts: hosts)?.time, now: now)
     }
 }
 
@@ -58,7 +48,44 @@ public struct SnapshotObservation: Equatable {
     public let at: Date
     public let count: Int
     public let newest: Date?
+    /// Failed checks preserve the last successful listing, if one exists.
+    public var failedAt: Date?
+    /// Historical schedule coverage survives later missing or unavailable listings.
+    var coveredThrough: Date?
     public init(planID: String, repoKey: String, at: Date, count: Int, newest: Date?) {
         self.planID = planID; self.repoKey = repoKey; self.at = at; self.count = count; self.newest = newest
+        coveredThrough = newest.flatMap { $0 <= at ? $0 : nil }
+    }
+}
+
+/// Protection describes evidence from the destination, independently of the last attempt's outcome.
+public struct Protection: Codable, Equatable {
+    public enum State: String, Codable { case unchecked, unavailable, missing, fresh, stale }
+    public let state: State
+    public let lastSuccess: Date?
+    public let lastListed: Date?
+    public let latestSnapshot: Date?
+    public let failedAt: Date?
+
+    public init(_ plan: Plan, _ inputs: StatusInputs) {
+        self = inputs.state(plan).protection
+    }
+
+    init(_ plan: Plan, _ inputs: StatusInputs, success: OperationRecord?) {
+        lastSuccess = success?.end
+        let fact = inputs.observations[plan.id].flatMap { $0.repoKey == plan.repo.ident ? $0 : nil }
+        lastListed = fact.flatMap { $0.at == .distantPast ? nil : $0.at }
+        latestSnapshot = fact?.newest
+        failedAt = fact?.failedAt
+        // The runner lists after transfer but before recording attempt_finished.
+        if !inputs.historyAvailable || failedAt != nil { state = .unavailable }
+        else if let fact, fact.count > 0 && fact.newest == nil { state = .unchecked }
+        else if let lastListed, lastListed >= (success?.start ?? .distantPast) {
+            switch FreshnessCheck.evaluate(plan, newest: latestSnapshot, now: inputs.now) {
+            case .missing: state = .missing
+            case .fresh: state = .fresh
+            case .stale: state = .stale
+            }
+        } else { state = .unchecked }
     }
 }

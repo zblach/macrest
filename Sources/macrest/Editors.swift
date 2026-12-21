@@ -59,6 +59,8 @@ struct SecretSourceFields: View {
     var valueLabel = "Value"
     /// A value is already saved for this slot: an empty field keeps it. Only then does the placeholder say so.
     var hasSaved = false
+    var simple = false
+    @State private var changeSource = false
     /// Generic-password items (service + account only; secrets are never read), loaded once per field.
     @State private var items: [(service: String, account: String)] = []
 
@@ -76,8 +78,12 @@ struct SecretSourceFields: View {
     }
 
     var body: some View {
-        Picker("Source", selection: $row.kind) {
-            ForEach(EnvRow.Kind.allCases.filter { allowNone || $0 != .none }) { Text($0.rawValue).tag($0) }
+        if simple && row.kind == .stored && !changeSource {
+            Button("Use another password source…") { changeSource = true }.buttonStyle(.link)
+        } else {
+            Picker("Source", selection: $row.kind) {
+                ForEach(EnvRow.Kind.allCases.filter { allowNone || $0 != .none }) { Text($0.rawValue).tag($0) }
+            }
         }
         switch row.kind {
         case .stored: field(valueLabel, $row.value, prompt: hasSaved ? "saved — type to replace" : valueLabel.lowercased(), secure: true)
@@ -144,7 +150,7 @@ struct ConnectionLED: View {
         case .untested: return (.orange, "Untested")
         case .testing: return (.secondary, step ?? "Testing…")
         case .connected: return (.green, connectedText)
-        case .empty: return (.orange, "No repository here")
+        case .empty: return (.orange, "No backups here yet")
         case .failed(let m): return (.red, m.split(separator: "\n").first.map(String.init) ?? m)
         }
     }
@@ -190,6 +196,14 @@ struct PlanEditor: View {
     @State private var excludesText: String
     @State private var excludeFilesText: String
     @State private var tagsText: String
+    @State private var adoptionText: String
+    @State private var flagText: String
+    @State private var rotation: [String] = []
+    @State private var loadedRotation = false
+    @State private var addingRotation = false
+    @State private var suggestions: Set<String>
+    @State private var adoptionPreview: String?
+    @State private var initialAdoption: String
     @State private var overdueText: String
     /// The repository sheet: an existing one to edit, or a new one.
     @State private var repoSheet: Repo?
@@ -197,6 +211,7 @@ struct PlanEditor: View {
     @State private var step: String?
     @State private var optionsOpen = false
     /// What the last Test found that won't stop a backup but is worth knowing (sparse images, other volumes).
+    @State private var accessIssue: AccessIssue?
     @State private var headsUps: [HeadsUp.Item] = []
     private static let newRepoTag = "\u{0}new"
 
@@ -204,10 +219,15 @@ struct PlanEditor: View {
         isNew = plan.id.isEmpty
         var plan = plan
         if plan.id.isEmpty {
-            // New backups: stay on the source's volume. A home-folder source also gets the macOS home preset
-            // (caches, cloud placeholders, …), chosen when the sources are known; shown in Options, entry by entry.
             plan.oneFileSystem = true
         }
+        if plan.schedule.kind == .daily && !plan.schedule.runsEveryDay { plan.schedule.kind = .weekly }
+        let previous = plan.excludePreset.flatMap(ExcludePreset.load)?.entries.map(\.pattern).filter { !plan.presetDisabled.contains($0) } ?? []
+        _suggestions = State(initialValue: Set(plan.selectedExclusions ?? previous))
+        _flagText = State(initialValue: plan.backupFlags.joined(separator: "\n"))
+        let adoption = (plan.adoptionTags ?? plan.extraTags).joined(separator: ", ")
+        _adoptionText = State(initialValue: adoption)
+        _initialAdoption = State(initialValue: adoption)
         _plan = State(initialValue: plan)
         _pathsText = State(initialValue: plan.paths.joined(separator: "\n"))
         _excludesText = State(initialValue: plan.excludes.joined(separator: "\n"))
@@ -216,40 +236,47 @@ struct PlanEditor: View {
         _overdueText = State(initialValue: plan.expectedWithinHours.map { String(Int($0)) } ?? "")
     }
 
-    /// Whether the person has set the preset themselves (then it's never chosen for them).
-    @State private var presetTouched = false
     private static let homePreset = ExcludePreset.load(ExcludePreset.macOSHome)
-    /// The preset as it will be saved: for a new backup, suggested from its sources until set by hand.
-    private var effectivePreset: String? {
-        isNew && !presetTouched ? ExcludePreset.suggested(for: lines(pathsText)) : plan.excludePreset
+    private var allDestinations: [String] { [plan.repositoryID] + rotation }
+    private var canConnect: Bool {
+        lines(pathsText).contains { MountedVolumes.root($0) != nil } ||
+        allDestinations.allSatisfy { MountedVolumes.root(app.config.repository($0)?.uri ?? "") != nil }
     }
 
-    private var idProblem: String? {
-        if plan.id.isEmpty { return nil }
-        if !Plan.isValidID(plan.id) { return "Use letters, numbers, - and _ only." }
-        if isNew && app.config.plans.contains(where: { $0.id == plan.id }) { return "A backup with this name exists." }
-        return nil
+    private var nameProblem: String? {
+        app.config.nameProblem(plan.name, planID: plan.id)
     }
 
     private var valid: Bool {
-        Plan.isValidID(plan.id) && idProblem == nil && app.config.repository(plan.repositoryID) != nil
+        !plan.name.trimmingCharacters(in: .whitespaces).isEmpty && nameProblem == nil && app.config.repository(plan.repositoryID) != nil
             && !lines(pathsText).isEmpty && plan.schedule.isValid
+            && (plan.schedule.kind != .connected || canConnect)
+            && (overdueText.isEmpty || (1...876000).contains(Int(overdueText) ?? 0))
+            && Plan.flagProblem(lines(flagText)) == nil
+            && (adoptionText == initialAdoption || adoptionText.isEmpty || adoptionPreview != nil)
+            && Set(allDestinations).count == allDestinations.count
+            && !assemble().extraTags.contains { $0.hasPrefix("plan:") || $0.hasPrefix("plan-id:") }
     }
 
     private func assemble() -> Plan {
         var p = plan
         if let r = app.config.repository(p.repositoryID) { p.repo = r }
+        p.name = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
         p.paths = lines(pathsText)
-        // Either/or: only the chosen kind is kept.
+        p.volumeIDs = p.volumeIDs.filter { p.paths.contains($0.key) }
         p.excludes = lines(excludesText)
         p.excludeFiles = lines(excludeFilesText)
-        p.excludePreset = effectivePreset
+        p.selectedExclusions = suggestions.sorted()
+        p.excludePreset = nil
+        p.presetDisabled = []
+        p.backupFlags = lines(flagText)
+        p.adoptionTags = adoptionText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         p.extraTags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if let h = Double(overdueText.trimmingCharacters(in: .whitespaces)), h > 0 { p.expectedWithinHours = h } else { p.expectedWithinHours = nil }
         return p
     }
 
-    /// Picker selection; choosing "New Repository…" opens the sheet and leaves the selection where it was.
+    /// Picker selection; choosing "Add Destination…" opens the sheet and leaves the selection where it was.
     private var repoChoice: Binding<String> {
         Binding(get: { plan.repositoryID }, set: { v in
             if v == Self.newRepoTag { repoSheet = Repo() } else { plan.repositoryID = v }
@@ -260,55 +287,76 @@ struct PlanEditor: View {
     private var inputsKey: Int {
         var h = Hasher()
         let p = assemble()
-        h.combine(p.repositoryID); h.combine(p.repo); h.combine(p.paths)
+        h.combine(p)
         return h.finalize()
     }
 
     var body: some View {
         EditorSheet(light: light, step: step, connectedText: "Ready to back up", testTitle: "Test",
-                    optionsCaption: "Enabled, ask first, excludes, tags and when to warn.",
+                    optionsCaption: "Source paths, snapshot tags and backup arguments.",
                     optionsOpen: $optionsOpen, saveTitle: "Save", canTest: valid, canSave: valid, busy: light.state == .testing,
                     width: 600, height: 700, test: test, save: {
-                        app.savePlan(assemble()); return true
+                        var saved = assemble()
+                        let volumes = MountedVolumes.current()
+                        for path in saved.paths where saved.volumeIDs[path] == nil { saved.volumeIDs[path] = volumes.identity(path) }
+                        app.savePlan(saved, offerTest: light.state == .untested, rotation: rotation)
+                        return true
                     }) {
             Section {
-                TextField("Name", text: $plan.id, prompt: Text("e.g. documents")).disabled(!isNew)
-                if let p = idProblem { Text(p).font(.caption).foregroundStyle(.red) }
+                TextField("Name", text: $plan.name, prompt: Text("e.g. Documents"))
+                Toggle("Enabled", isOn: $plan.enabled)
+                if let p = nameProblem { Text(p).font(.caption).foregroundStyle(.red) }
             }
+            Section("What to back up") {
+                ForEach(Array(lines(pathsText).enumerated()), id: \.offset) { index, path in
+                    HStack {
+                        Label(path, systemImage: "folder").lineLimit(1).truncationMode(.middle).help(path)
+                        Spacer()
+                        Button("Remove", systemImage: "minus.circle") {
+                            var paths = lines(pathsText)
+                            if paths.indices.contains(index) { paths.remove(at: index) }
+                            pathsText = paths.joined(separator: "\n")
+                        }.labelStyle(.iconOnly).buttonStyle(.borderless)
+                    }
+                }
+                Button("Add Files or Folders…", systemImage: "folder.badge.plus", action: addFolders)
+                Toggle("Stay on each source’s volume", isOn: $plan.oneFileSystem)
+                    .help("Skip other disks and network mounts inside the selected folders.")
+            }
+            exclusions
             Section {
                 if app.config.repositories.isEmpty {
-                    LabeledContent("Repository") {
-                        Button("Set Up a Repository…") { repoSheet = Repo() }
-                    }
+                    Button("Choose Drive or Folder…", systemImage: "externaldrive") { chooseDestinationFolder() }
+                    Button("Server or Cloud Storage…", systemImage: "cloud") { repoSheet = Repo(uri: "sftp::") }
                 } else {
-                    LabeledContent("Repository") {
+                    LabeledContent("Destination") {
                         HStack {
                             Picker("", selection: repoChoice) {
                                 if plan.repositoryID.isEmpty { Text("Choose…").tag("") }
-                                ForEach(app.config.repositories, id: \.ref) { r in Text(r.displayName).tag(r.ref) }
+                                ForEach(app.config.repositories.filter { !rotation.contains($0.ref) }, id: \.ref) { r in Text(r.displayName).tag(r.ref) }
                                 Divider()
-                                Text("New Repository…").tag(Self.newRepoTag)
+                                Text("Add Destination…").tag(Self.newRepoTag)
                             }
                             .labelsHidden()
-                            Button("Edit…") { repoSheet = app.config.repository(plan.repositoryID) }
+                            Button(app.config.repository(plan.repositoryID)?.hasHooks == true ? "Review…" : "Edit…") { repoSheet = app.config.repository(plan.repositoryID) }
                                 .disabled(app.config.repository(plan.repositoryID) == nil)
                         }
                     }
                 }
+                if !plan.repositoryID.isEmpty { rotationFields }
             } header: {
                 Text("Where to")
             } footer: {
                 if let r = app.config.repository(plan.repositoryID) {
+                    let others = app.config.plans(using: r.ref).filter { $0.id != plan.id }.map(\.name)
                     Text(r.uri).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    if !others.isEmpty { Text("Also used by " + others.joined(separator: ", ")) }
+                    if r.hasHooks { Text(Repo.reviewMessage).foregroundStyle(.orange) }
                 } else {
-                    Text("Pick where backups go, or set up a new repository. Location, password and mounting live there and are shared by every backup that uses it.")
+                    Text("Choose a drive, a folder or online storage. You can use the same destination for several backups.")
                 }
             }
-            Section("When") { ScheduleEditor(schedule: $plan.schedule) }
-            Section("What to back up (one path per line)") {
-                TextEditor(text: $pathsText).font(.callout.monospaced()).frame(height: 60)
-                Button("Add Folder…", action: addFolders)
-            }
+            scheduleFields
             if !headsUps.isEmpty {
                 Section {
                     ForEach(HeadsUp.summary(headsUps), id: \.self) { Text($0).font(.callout) }
@@ -329,31 +377,37 @@ struct PlanEditor: View {
                     Text("Sparse disk images take almost no space but restic reads every byte, so they make backups slow. Exclude adds the path to this backup’s excludes.")
                 }
             }
-            Section("Keep") { RetentionEditor(r: $plan.retention) }
+            Section("Keep") {
+                RetentionEditor(r: $plan.retention)
+                Toggle("Pause retention and keep all snapshots", isOn: $plan.retentionPaused)
+            }
         } options: {
             options
         } extraButtons: {
-            if case .failed(let m) = light.state, m.contains("macrest-run needs access to") {
+            if case .failed = light.state, accessIssue == .folders {
                 Button("Open Files & Folders…") { NSWorkspace.shared.open(Privacy.filesAndFoldersURL) }
             }
-            if case .failed(let m) = light.state, m.contains(Privacy.fullDiskAccessHint) {
+            if case .failed = light.state, accessIssue == .fullDisk {
                 // The one-time fix, right where the test said so: add macrest-run to Full Disk Access.
                 Button("Open Privacy & Security…") { NSWorkspace.shared.open(Privacy.settingsURL) }
                 Button("Show macrest-run") { NSWorkspace.shared.activateFileViewerSelecting([app.runnerURL]) }
             }
         }
+        .onChange(of: plan.repositoryID) { _, _ in adoptionPreview = nil }
         .onChange(of: inputsKey) { _, k in light.inputsChanged(k) }
-        .onAppear { if DemoLaunch.autoTest { DispatchQueue.main.async { test() } } }
-        .alert(privacyAsk?.title ?? "", isPresented: Binding(get: { privacyAsk != nil && !askAnswered }, set: { if !$0 { askAnswered = true } })) {
-            Button(privacyAsk?.fullDiskAccess == true ? "Test" : "Continue") { askAnswered = true; runTest() }
-            Button("Open Settings…") {
-                askAnswered = true
-                NSWorkspace.shared.open(privacyAsk?.fullDiskAccess == true ? Privacy.settingsURL : Privacy.filesAndFoldersURL)
+        .onAppear {
+            if !loadedRotation {
+                rotation = app.config.rotation(for: plan).filter { $0.id != plan.id }.map(\.repositoryID)
+                loadedRotation = true
             }
-            Button("Cancel", role: .cancel) { askAnswered = true }
-        } message: { Text(privacyAsk?.body ?? "") }
-        .sheet(item: $repoSheet) { r in
-            RepositoryEditor(repo: r) { saved in plan.repositoryID = saved.ref }.environmentObject(app)
+        }
+        .onAppear { if DemoLaunch.autoTest { DispatchQueue.main.async { test() } } }
+        .sheet(item: $repoSheet, onDismiss: { addingRotation = false }) { r in
+            RepositoryEditor(repo: r, isNew: app.config.repository(r.ref) == nil) { saved in
+                if addingRotation {
+                    if !allDestinations.contains(saved.ref) { rotation.append(saved.ref) }
+                } else { plan.repositoryID = saved.ref }
+            }.environmentObject(app)
         }
     }
 
@@ -362,24 +416,17 @@ struct PlanEditor: View {
         headsUps.removeAll { $0.path == path || $0.path.hasPrefix(path + "/") }
     }
 
-    /// The plan's test: the runner's preflight on the edited plan (setup, destination, server, password, sources).
-    @State private var privacyAsk: Privacy.Ask?
-    @State private var askAnswered = false
+    /// The plan's test: the runner's preflight on the edited plan (destination, server, password, sources).
+    /// Test is already an explicit, interactive request. Let the runner check current access.
     private func test() {
-        if privacyAsk == nil, let a = Privacy.ask(app.privacyDecision(assemble()), plan: plan.id.isEmpty ? "this backup" : plan.id) {
-            privacyAsk = a   // asked once per editing session; Continue runs the test
-            return
-        }
-        runTest()
-    }
-    private func runTest() {
         step = nil
+        accessIssue = nil
         headsUps = []
         let key = inputsKey
         light.begin(key)
         let p = assemble()
         Task {
-            let problem = await app.testPlan(p, step: { s in Task { @MainActor in step = s } },
+            let problem = await app.testPlan(p, access: { issue in Task { @MainActor in accessIssue = issue } }, step: { s in Task { @MainActor in step = s } },
                                              headsUp: { item in Task { @MainActor in headsUps.append(item) } })
             light.finish(key, error: problem)
             step = nil
@@ -389,44 +436,117 @@ struct PlanEditor: View {
     /// Everything that has a sensible default, folded away so a new backup is four decisions.
     @ViewBuilder private var options: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Toggle("Enabled", isOn: $plan.enabled)
-            Toggle("Ask 5 minutes before scheduled runs", isOn: $plan.askFirst)
-                .help("A notification offers Run Now, Postpone 1 Hour or Skip. No answer means it runs.")
-            if let preset = Self.homePreset {
-                Toggle("Skip macOS home-folder clutter (preset v\(preset.version))", isOn: Binding(
-                    get: { effectivePreset == preset.name },
-                    set: { on in presetTouched = true; plan.excludePreset = on ? preset.name : nil }))
-                    .help("Caches, logs, iCloud and cloud-drive placeholders, Xcode build products and more: a list that ships with macrest and updates with it.")
-                if effectivePreset == preset.name {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(preset.entries, id: \.pattern) { e in
-                            Toggle(ExcludePreset.display(e.pattern), isOn: Binding(
-                                get: { !plan.presetDisabled.contains(e.pattern) },
-                                set: { on in
-                                    presetTouched = true; plan.excludePreset = preset.name
-                                    if on { plan.presetDisabled.removeAll { $0 == e.pattern } } else { plan.presetDisabled.append(e.pattern) }
-                                }))
-                                .font(.caption.monospaced()).help(e.reason)
-                        }
-                    }
-                    .padding(.leading, 20)
-                }
+            labelled("Source paths", "One file or folder per line.") {
+                TextEditor(text: $pathsText).font(.callout.monospaced()).frame(height: 60)
             }
-            labelled("Exclude", "restic patterns or paths, one per line (Heads-up › Exclude adds here).") {
-                TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 54)
-            }
-            labelled("Exclude files", "Files of restic patterns, one path per line. Read at backup time, not copied.") {
-                TextEditor(text: $excludeFilesText).font(.callout.monospaced()).frame(height: 36)
-                Button("Choose File…", action: addExcludeFiles)
-            }
-            Toggle("Skip cache folders (CACHEDIR.TAG)", isOn: $plan.excludeCaches)
-            Toggle("Stay on the source’s volume", isOn: $plan.oneFileSystem)
-                .help("Don't descend into other disks or network mounts found under the backed-up folders.")
-            labelled("Tags", "Also tag new snapshots with these (comma-separated), and treat existing snapshots carrying all of them as this backup's. Use this to adopt backups made before macrest.") {
+            labelled("Snapshot tags", "Comma-separated labels for new snapshots. Names beginning with plan: or plan-id: are reserved.") {
                 TextField("", text: $tagsText, prompt: Text("laptop")).textFieldStyle(.roundedBorder)
             }
-            labelled("Warn after (hours)", "Alert when the repository has no snapshot newer than this. Empty: derived from the schedule (currently \(Int(plan.schedule.expectedWindowHours)) h).") {
-                TextField("", text: $overdueText, prompt: Text("automatic")).textFieldStyle(.roundedBorder).frame(width: 120)
+            DisclosureGroup("Adopt existing snapshots") {
+                Text("Count this Mac’s older snapshots with all these tags toward backup health. This does not change retention.")
+                TextField("Matching tags", text: $adoptionText).onChange(of: adoptionText) { _, _ in adoptionPreview = nil }
+                Button("Preview Matches") { previewAdoption() }.disabled(adoptionText.isEmpty || plan.repositoryID.isEmpty)
+                if let preview = adoptionPreview { Text(preview) }
+            }
+            labelled("Backup arguments", "Only for this backup. One per line. Supports --force, --ignore-ctime, --ignore-inode, --with-atime, --no-scan and --read-concurrency=N.") {
+                TextEditor(text: $flagText).font(.callout.monospaced()).frame(height: 40)
+                if let issue = Plan.flagProblem(lines(flagText)) { Text(issue).foregroundStyle(.red) }
+            }
+        }
+    }
+
+    private func previewAdoption() {
+        let draft = assemble()
+        let input = adoptionText
+        Task {
+            do {
+                let snapshots = try await app.snapshots(draft)
+                guard input == adoptionText, draft.repositoryID == plan.repositoryID else { return }
+                let matches = snapshots.filter { snap in
+                    let tags = snap.tags ?? []
+                    return !tags.contains { $0.hasPrefix("plan-id:") } && !(draft.adoptionTags ?? []).isEmpty
+                        && (draft.adoptionTags ?? []).allSatisfy(tags.contains) && app.identity.all.contains(snap.hostname)
+                }
+                adoptionPreview = "\(matches.count) matches · " + matches.prefix(4).map { String($0.id.prefix(8)) }.joined(separator: ", ")
+            } catch { app.alert = error.localizedDescription }
+        }
+    }
+
+    @ViewBuilder private var rotationFields: some View {
+        ForEach(rotation, id: \.self) { ref in
+            HStack {
+                Label(app.config.repository(ref)?.displayName ?? ref, systemImage: "externaldrive")
+                Spacer()
+                Button("Remove") { rotation.removeAll { $0 == ref } }
+            }
+        }
+        Menu("Add Rotation Destination…") {
+            ForEach(app.config.repositories.filter { !allDestinations.contains($0.ref) }, id: \.ref) { repo in
+                Button(repo.displayName) { rotation.append(repo.ref) }
+            }
+            Button("New Destination…") { addingRotation = true; repoSheet = Repo() }
+        }
+        if !rotation.isEmpty {
+            Text("Each available destination gets its own history and reminders. Edits apply to all except Test, adoption and retention pause, which use the selected destination.").font(.caption)
+        }
+    }
+
+    private var scheduleFields: some View {
+        Section("Schedule") {
+            ScheduleEditor(schedule: $plan.schedule)
+            if plan.schedule.kind == .connected && !canConnect {
+                Text("Choose a source or destination on a mounted drive.").foregroundStyle(.orange)
+            }
+            if plan.schedule.isCalendar {
+                Toggle("Notify 5 minutes before starting", isOn: $plan.askFirst)
+                    .help("Run, postpone or skip. With no answer the backup runs as scheduled.")
+            }
+            HStack {
+                Text(plan.schedule.isCalendar ? "Warn after" : "Remind after")
+                Spacer()
+                TextField("", text: $overdueText, prompt: Text(plan.schedule.isCalendar ? "Automatic (\(Int(plan.schedule.expectedWindowHours)))" : "Off"))
+                    .frame(width: 140).textFieldStyle(.roundedBorder)
+                Text("hours").foregroundStyle(.secondary)
+            }
+            if !overdueText.isEmpty && !(1...876000).contains(Int(overdueText) ?? 0) {
+                Text("Enter a whole number of hours from 1 to 876000.").foregroundStyle(.red)
+            }
+        }
+    }
+
+    private var exclusions: some View {
+        Section("Exclusions") {
+            Toggle("Skip folders marked as caches", isOn: $plan.excludeCaches)
+                .help("Skip contents of folders with a valid CACHEDIR.TAG file.")
+            Text("Some apps mark temporary files as safe to skip. Other caches can be selected below.").font(.caption).foregroundStyle(.secondary)
+            if let preset = Self.homePreset {
+                DisclosureGroup("Suggested exclusions (\(suggestions.count) selected)") {
+                    ForEach(preset.entries, id: \.pattern) { item in
+                        Toggle(isOn: Binding(get: { suggestions.contains(item.pattern) }, set: { on in
+                            if on { suggestions.insert(item.pattern) } else { suggestions.remove(item.pattern) }
+                        })) {
+                            VStack(alignment: .leading) {
+                                Text(ExcludePreset.display(item.pattern)).lineLimit(2)
+                                Text(item.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+            }
+            DisclosureGroup("Excluded files and folders (\(lines(excludesText).count))") {
+                TextEditor(text: $excludesText).font(.callout.monospaced()).frame(height: 60)
+                Button("Add Exclusion…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true
+                    panel.canChooseDirectories = true
+                    panel.allowsMultipleSelection = true
+                    if panel.runModal() == .OK { for url in panel.urls { exclude(url.path) } }
+                }
+                Text("One path or restic pattern per line.").font(.caption)
+            }
+            DisclosureGroup("Pattern files (\(lines(excludeFilesText).count))") {
+                TextEditor(text: $excludeFilesText).font(.callout.monospaced()).frame(height: 40)
+                Button("Choose File…", action: addExcludeFiles)
             }
         }
     }
@@ -441,12 +561,27 @@ struct PlanEditor: View {
         excludeFilesText = (lines(excludeFilesText) + p.urls.map(\.path)).joined(separator: "\n")
     }
 
+    private func chooseDestinationFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose Destination"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        if let saved = app.config.repositories.first(where: { $0.uri == folder.path }) {
+            plan.repositoryID = saved.ref
+        } else {
+            repoSheet = Repo(name: folder.lastPathComponent, uri: folder.path)
+        }
+    }
+
     private func addFolders() {
         let p = NSOpenPanel()
         p.canChooseDirectories = true
         p.canChooseFiles = true
         p.allowsMultipleSelection = true
         guard p.runModal() == .OK else { return }
+        if plan.name.isEmpty, let first = p.urls.first { plan.name = first.lastPathComponent }
         pathsText = (lines(pathsText) + p.urls.map(\.path)).joined(separator: "\n")
     }
 }
@@ -461,8 +596,7 @@ struct PlanEditor: View {
 
 extension Repo: Identifiable {}  // `id` (empty for an unsaved repository)
 
-/// Where backups go: backend, location, password and the connection light up front; credentials, flags and the
-/// setup/teardown hooks under Options (DECISIONS 25). Used to set up a new repository and to edit one.
+/// Shared destination editor, also presented inside New Backup.
 struct RepositoryEditor: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
@@ -471,7 +605,7 @@ struct RepositoryEditor: View {
     @State private var repo: Repo
     @State private var location: RepoLocation
     @State private var flagsText: String
-    @State private var setupTimeoutText: String
+    @State private var reviewedScripts = false
     @State private var pwRow: EnvRow
     /// The kind's credentials (B2 account, S3 keys, …): main form. `envRows` are any other variables: Options.
     @State private var credRows: [EnvRow]
@@ -483,13 +617,12 @@ struct RepositoryEditor: View {
     @State private var optionsOpen = DemoLaunch.openOptions
     private var busy: Bool { initializing || light.state == .testing }
 
-    init(repo: Repo, onSave: @escaping (Repo) -> Void = { _ in }) {
-        isNew = repo.id.isEmpty && repo.uri.isEmpty
+    init(repo: Repo, isNew: Bool, onSave: @escaping (Repo) -> Void = { _ in }) {
+        self.isNew = isNew
         self.onSave = onSave
         _repo = State(initialValue: repo)
         _location = State(initialValue: RepoLocation(uri: repo.uri))
         _flagsText = State(initialValue: repo.flags.joined(separator: "\n"))
-        _setupTimeoutText = State(initialValue: String(Int(repo.setupTimeout)))
         // Stored values are never read back into the app (only macrest-run reads secrets): fields start empty,
         // and empty means keep what is saved.
         _pwRow = State(initialValue: EnvRow(key: "password", source: repo.password, storedValue: ""))
@@ -533,9 +666,13 @@ struct RepositoryEditor: View {
 
     private func assemble() -> Repo {
         var r = repo
-        if r.id.isEmpty { r.id = "repo-" + UUID().uuidString.prefix(8).lowercased() }
+        if !isNew && r.id.isEmpty { r.id = repo.ref }
+        if isNew && r.id.isEmpty { r.id = StableID.new() }
         r.uri = location.uri.trimmingCharacters(in: .whitespacesAndNewlines)
         if r.name.trimmingCharacters(in: .whitespaces).isEmpty { r.name = "" }
+        if r.uri != repo.uri || r.volumeID == nil {
+            r.volumeID = MountedVolumes.root(r.uri) == nil ? nil : MountedVolumes.current().identity(r.uri)
+        }
         r.flags = lines(flagsText)
         r.password = pwRow.source
         // Extra variables without a name or a value are dropped (an empty typed value keeps one already saved).
@@ -544,9 +681,7 @@ struct RepositoryEditor: View {
                 && (r.kind == .stored || configured(r))
         }
         r.env = Dictionary((activeCreds + extras).map { ($0.key, $0.source) }, uniquingKeysWith: { _, b in b })
-        r.setupCommand = r.setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        r.teardownCommand = r.teardownCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let t = Double(setupTimeoutText.trimmingCharacters(in: .whitespaces)), t > 0 { r.setupTimeout = t } else { r.setupTimeout = Repo.defaultSetupTimeout }
+        if reviewedScripts { r.removeLegacyHooks() }
         return r
     }
 
@@ -564,30 +699,72 @@ struct RepositoryEditor: View {
         return h.finalize()
     }
 
-    private var valid: Bool { !location.uri.trimmingCharacters(in: .whitespaces).isEmpty && missingCreds.isEmpty }
+    private var duplicate: Repo? {
+        let uri = location.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = assemble().volumeID
+        return app.config.repositories.first {
+            $0.ref != repo.ref && $0.uri == uri && !uri.isEmpty && (id == nil || $0.volumeID == nil || $0.volumeID == id)
+        }
+    }
+    private var valid: Bool {
+        func filled(_ value: String) -> Bool { !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        switch location.backend {
+        case .sftp: guard filled(location.host), filled(location.path) else { return false }
+        case .s3, .b2, .rclone: guard filled(location.bucket) else { return false }
+        case .rest, .other: guard filled(location.url) else { return false }
+        case .local: guard filled(location.path) else { return false }
+        }
+        return assemble().argumentProblem == nil && missingCreds.isEmpty &&
+        (!repo.hasHooks || reviewedScripts) && duplicate == nil && (!isNew || pwRow.kind == .none || configured(pwRow))
+    }
 
     var body: some View {
         EditorSheet(light: light, step: step, connectedText: connectedText, testTitle: "Test Connection",
-                    optionsCaption: "Extra environment variables, extra restic flags, and commands that mount the destination before a backup.",
+                    optionsCaption: "Environment variables and extra restic flags.",
                     optionsOpen: $optionsOpen, saveTitle: isNew ? "Add" : "Save", canTest: valid, canSave: valid, busy: busy,
                     width: 600, height: 620, test: test, save: {
                         let r = assemble()
                         guard app.saveRepository(r, stored: stored()) else { return false }
                         onSave(r); return true
                     }) {
+            if repo.hasHooks {
+                Section("Review required") {
+                    Text("Backups are paused. Arrange mounting outside macrest and verify the destination below before resuming.")
+                    DisclosureGroup("Previous scripts") {
+                        Text([repo.setupCommand, repo.teardownCommand].filter { !$0.isEmpty }.joined(separator: "\n"))
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    Toggle("Remove these scripts on save and allow backups without them", isOn: $reviewedScripts)
+                }
+            }
+            let users = app.config.plans(using: repo.ref).map(\.name)
+            if !users.isEmpty {
+                Section("Used by") { Text("Changes affect " + users.joined(separator: ", ")) }
+            }
             Section {
                 TextField("Name", text: $repo.name, prompt: Text(location.uri.isEmpty ? "e.g. NAS pool" : location.uri))
                 Picker("Kind", selection: $location.backend) {
-                    ForEach(RepoLocation.Backend.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(RepoLocation.Backend.allCases) { kind in
+                        Text(kind == .local ? "Drive, folder or mounted share" : kind == .sftp ? "Remote server (SFTP)" : kind.rawValue).tag(kind)
+                    }
                 }
                 locationFields
             } header: {
-                Text(isNew ? "New repository" : "Repository")
+                Text(isNew ? "New destination" : "Destination")
             } footer: {
-                if !location.uri.isEmpty { Text(location.uri).font(.caption.monospaced()).textSelection(.enabled) }
+                if let match = duplicate {
+                    Text("Already saved as \(match.displayName).")
+                    if isNew { Button("Use \(match.displayName)") { onSave(match); dismiss() } }
+                } else if location.backend == .local {
+                    Text("Choose a folder on this Mac, an external drive or a connected network share.")
+                } else if !location.uri.isEmpty { Text(location.uri).font(.caption.monospaced()).textSelection(.enabled) }
             }
-            Section("Repository password") {
-                SecretSourceFields(row: $pwRow, allowNone: true, valueLabel: "Password", hasSaved: repo.password == .stored && !isNew)
+            Section {
+                SecretSourceFields(row: $pwRow, allowNone: true, valueLabel: "Password", hasSaved: repo.password == .stored && !isNew, simple: true)
+            } header: {
+                Text("Backup password")
+            } footer: {
+                if isNew { Text("Use the existing password or choose one for new storage. Keep a copy for recovery.") }
             }
             if !location.backend.credentials.isEmpty {
                 Section {
@@ -605,7 +782,7 @@ struct RepositoryEditor: View {
         } options: {
             options
         } extraButtons: {
-            if light.state == .empty { Button("Initialize Repository") { initialize() }.disabled(busy) }
+            if light.state == .empty { Button("Create Backup Storage") { initialize() }.disabled(busy) }
         }
         .onChange(of: inputsKey) { _, k in light.inputsChanged(k) }
         .onAppear { if DemoLaunch.autoTest { DispatchQueue.main.async { test() } } }
@@ -637,7 +814,7 @@ struct RepositoryEditor: View {
             TextField("Remote", text: $location.bucket, prompt: Text("a remote from rclone config"))
             TextField("Path", text: $location.path)
         case .other:
-            TextField("Repository", text: $location.url, prompt: Text("azure:container:/path, gs:bucket:/path, …"))
+            TextField("Destination", text: $location.url, prompt: Text("azure:container:/path, gs:bucket:/path, …"))
         }
     }
 
@@ -658,19 +835,9 @@ struct RepositoryEditor: View {
                 }
                 Button("Add Variable") { envRows.append(EnvRow()) }
             }
-            labelled("Extra restic flags", "One argument per line, e.g. -o then sftp.args=…") {
+            labelled("Destination arguments", "Applied to every operation, including browsing, restoring and maintenance. One argument per line, e.g. -o then sftp.args=…") {
+                if let issue = assemble().argumentProblem { Text(issue).foregroundStyle(.red) }
                 TextEditor(text: $flagsText).font(.callout.monospaced()).frame(height: 40)
-            }
-            labelled("Setup", "Runs before a backup, before the destination is checked, e.g. a command that mounts it. Shared: if another backup is already using this repository, it isn't run again. Must be safe to run when already mounted. If it fails, the backup couldn’t start.") {
-                TextField("", text: $repo.setupCommand, prompt: Text("anylinuxfs mount /dev/disk5 -o zpool=tank"))
-                    .textFieldStyle(.roundedBorder).font(.callout.monospaced())
-            }
-            labelled("Give setup (seconds)", "How long setup may take before the backup is called off.") {
-                TextField("", text: $setupTimeoutText).textFieldStyle(.roundedBorder).frame(width: 120)
-            }
-            labelled("Teardown", "Runs when the last backup using this repository finishes, whatever the outcome, e.g. an unmount.") {
-                TextField("", text: $repo.teardownCommand, prompt: Text("anylinuxfs unmount"))
-                    .textFieldStyle(.roundedBorder).font(.callout.monospaced())
             }
         }
         .multilineTextAlignment(.leading)
@@ -693,11 +860,11 @@ struct RepositoryEditor: View {
         Task {
             switch await app.testRepository(r, s, step: { s in Task { @MainActor in step = s } }) {
             case .existing(let n?, let hosts, _):
-                connectedText = "Existing repository · \(n) snapshot" + (n == 1 ? "" : "s") + (hosts > 1 ? " · \(hosts) hosts" : "")
+                connectedText = "Existing destination · \(n) snapshot" + (n == 1 ? "" : "s") + (hosts > 1 ? " · \(hosts) hosts" : "")
                 light.finish(key, error: nil)
             case .existing(nil, _, let err):
                 // Connected and the password is right, but listing failed: say so instead of showing 0.
-                connectedText = "Existing repository · couldn’t list snapshots: " + (err ?? "unknown error")
+                connectedText = "Existing destination · couldn’t list snapshots: " + (err ?? "unknown error")
                 light.finish(key, error: nil)
             case .empty: light.finishEmpty(key)
             case .failed(let m): light.finish(key, error: m)
@@ -715,7 +882,7 @@ struct RepositoryEditor: View {
             light.begin(key)
             do {
                 try await app.initRepo(r, s)
-                connectedText = "Repository initialized · 0 snapshots"
+                connectedText = "Storage created · 0 snapshots"
                 light.finish(key, error: nil)
             } catch { light.finish(key, error: error.localizedDescription) }
             initializing = false
@@ -748,13 +915,25 @@ struct ScheduleEditor: View {
         }
         .onChange(of: schedule.kind) { old, new in
             // The hourly offset is an implementation detail: assign it on entering hourly, clear it on leaving.
+            if new == .daily { schedule.weekdays = Set(0..<7) }
+            if new == .weekly && schedule.runsEveryDay { schedule.weekdays = [Calendar.current.component(.weekday, from: Date()) - 1] }
             if new == .hourly { schedule.minute = Schedule.jitteredMinute() }
             else if old == .hourly { schedule.minute = 0 }
         }
         switch schedule.kind {
         case .hourly:
             EmptyView()
+        case .manual:
+            Text("Only runs when you choose Back Up Now.").font(.caption)
+        case .connected:
+            Picker("Minimum interval", selection: Binding(get: { schedule.minimumHours ?? 24 }, set: { schedule.minimumHours = $0 })) {
+                Text("Every connection").tag(0)
+                ForEach([1, 6, 12, 24, 48, 168], id: \.self) { Text("\($0) hours").tag($0) }
+            }
+            Text("Runs when the required drives become available.").font(.caption)
         case .daily:
+            DatePicker("Time", selection: time, displayedComponents: .hourAndMinute)
+        case .weekly:
             HStack {
                 ForEach(0..<7, id: \.self) { d in
                     Toggle(Schedule.dayNames[d], isOn: dayBinding(d)).toggleStyle(.button)
@@ -770,7 +949,7 @@ struct ScheduleEditor: View {
             }
             DatePicker("Starting at", selection: time, displayedComponents: .hourAndMinute)
         }
-        Text(schedule.isValid ? detail : "Pick at least one day").font(.caption).foregroundStyle(.secondary)
+        if schedule.isCalendar { Text(schedule.isValid ? detail : "Pick at least one day").font(.caption).foregroundStyle(.secondary) }
     }
 
     private var detail: String {
@@ -787,7 +966,7 @@ struct RetentionEditor: View {
         let id: String, name: String, blurb: String, value: Retention
     }
     static let presets: [Preset] = [
-        .init(id: "all", name: "Keep everything", blurb: "Nothing is ever deleted. The repository grows without bound.",
+        .init(id: "all", name: "Keep everything", blurb: "Nothing is ever deleted. The destination grows without bound.",
               value: Retention(keepDaily: nil, keepWeekly: nil, keepMonthly: nil)),
         .init(id: "recent", name: "Most recent 30", blurb: "Only the 30 newest snapshots.",
               value: Retention(keepLast: 30, keepDaily: nil, keepWeekly: nil, keepMonthly: nil)),
@@ -925,7 +1104,7 @@ struct EditorSheet<Fields: View, Options: View, Extra: View>: View {
                     fields()
                     if let caption = optionsCaption {
                         Section {
-                            DisclosureGroup("Options", isExpanded: $optionsOpen) { options().padding(.top, 6) }
+                            DisclosureGroup("Advanced Options", isExpanded: $optionsOpen) { options().padding(.top, 6) }
                         } footer: {
                             Text(caption)
                         }

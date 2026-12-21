@@ -87,10 +87,11 @@ struct StatusSymbol: View {
 
     private struct Spinner: View {
         let name: String
+        @Environment(\.accessibilityReduceMotion) private var reduce
         @State private var angle = 0.0
         var body: some View {
             Image(systemName: name)
-                .rotationEffect(.degrees(angle))
+                .rotationEffect(.degrees(reduce ? 0 : angle))
                 .onAppear {
                     withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) { angle = 360 }
                 }

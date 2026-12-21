@@ -13,9 +13,9 @@ public enum PreStartPrompt {
 
     /// The tick's side: post the question for a slot (the app, if running, shows it). The answer comes back as a
     /// `prompt_answer` event, recorded through `macrest-run record`; the tick acts on it.
-    public static func post(planID: String, slot: Date, minutes: Int) {
+    public static func post(planID: String, name: String, slot: Date, minutes: Int) {
         DistributedNotificationCenter.default().postNotificationName(question, object: nil, userInfo: [
-            "plan": planID, "token": token(planID: planID, slot: slot), "minutes": minutes,
+            "plan": planID, "name": name, "token": token(planID: planID, slot: slot), "minutes": minutes,
         ], deliverImmediately: true)
     }
     public static func token(planID: String, slot: Date) -> String { "\(planID)|\(Int(slot.timeIntervalSince1970))" }
@@ -30,35 +30,4 @@ public enum PreStartPrompt {
                                               payload: "{\"slot\":\(slot.timeIntervalSince1970),\"answer\":\"\(a.rawValue)\"}")])
     }
 
-    /// Runner side (earlier builds asked from inside the run; kept for the test of its timeout).
-    @MainActor
-    public static func ask(planID: String, timeout: TimeInterval = lead) async -> Answer {
-        let token = UUID().uuidString
-        let center = DistributedNotificationCenter.default()
-        return await withCheckedContinuation { (cont: CheckedContinuation<Answer, Never>) in
-            var observer: NSObjectProtocol?
-            var done = false
-            let finish = { (a: Answer) in
-                guard !done else { return }
-                done = true
-                if let o = observer { center.removeObserver(o) }
-                cont.resume(returning: a)
-            }
-            observer = center.addObserver(forName: answer, object: nil, queue: .main) { n in
-                guard n.userInfo?["token"] as? String == token else { return }
-                let a = (n.userInfo?["answer"] as? String).flatMap(Answer.init(rawValue:)) ?? .run
-                MainActor.assumeIsolated { finish(a) }
-            }
-            center.postNotificationName(question, object: nil, userInfo: [
-                "plan": planID, "token": token, "minutes": Int((timeout / 60).rounded()),
-            ], deliverImmediately: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { MainActor.assumeIsolated { finish(.run) } }
-        }
-    }
-
-    /// Presenter side.
-    public static func reply(token: String, _ a: Answer) {
-        DistributedNotificationCenter.default().postNotificationName(
-            answer, object: nil, userInfo: ["token": token, "answer": a.rawValue], deliverImmediately: true)
-    }
 }

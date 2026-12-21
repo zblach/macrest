@@ -1,30 +1,15 @@
 import Foundation
 
 public enum Shell {
-    /// Runs `/bin/sh -c` and returns stdout without the trailing newline. Killed after `timeout`.
+    /// Runs `/bin/sh -c` and returns stdout without the trailing newline. The whole process tree is killed after
+    /// `timeout`. The command isn't quoted in errors: it may hold a secret inline.
     public static func capture(_ command: String, timeout: TimeInterval = 60) throws -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", command]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
-        p.environment = env
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        p.standardInput = FileHandle.nullDevice
-        try p.run()
-        let timedOut = Locked(false)
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-            if p.isRunning { timedOut.with { $0 = true }; p.terminate() }
-        }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        if timedOut.with({ $0 }) { throw ResticError(message: "Secret command timed out after \(Int(timeout))s.") }
-        guard p.terminationStatus == 0 else {
-            throw ResticError(message: "Secret command failed (exit \(p.terminationStatus)): \(command.prefix(60))")
-        }
-        var s = String(decoding: data, as: UTF8.self)
+        let r = try SpawnedProcess.capture("/bin/sh", ["-c", command], env: env, timeout: timeout)
+        if r.timedOut { throw ResticError(message: "Command timed out after \(Int(timeout))s.") }
+        guard r.status == 0 else { throw ResticError(message: "Command failed (exit \(r.status)).") }
+        var s = String(decoding: r.stdout, as: UTF8.self)
         while s.hasSuffix("\n") || s.hasSuffix("\r") { s.removeLast() }
         return s
     }
@@ -36,16 +21,20 @@ public enum SecretResolver {
     }
 
 
-    public static func resolve(_ source: SecretSource, repoKey: String, slot: String, stored: String?, readSlots: Bool = true) throws -> String {
+    /// `keys`: the repository's slot keys, its own first. A value found under an earlier build's key is copied to its own.
+    public static func resolve(_ source: SecretSource, keys: [String], slot: String, stored: String?, readSlots: Bool = true) throws -> String {
         switch source {
         case .none:
             return ""
         case .stored:
             if stored == nil && !readSlots { throw ResticError(message: "Type the value for “\(slot)”, or save the repository first.") }
-            guard let v = stored ?? Keychain.loadValue(account: repoKey + "/" + slot) else {
-                throw ResticError(message: "No stored value for “\(slot)”. Edit the backup and enter it.")
+            if let v = stored { return v }
+            for (i, k) in keys.enumerated() {
+                guard let v = Keychain.loadValue(account: k + "/" + slot) else { continue }
+                if i > 0 { try? Keychain.saveValue(v, account: keys[0] + "/" + slot) }
+                return v
             }
-            return v
+            throw ResticError(message: "No stored value for “\(slot)”. Edit the repository and enter it.")
         case .keychain(let service, let account):
             // Read in-process, so the Keychain prompt names macrest-run and "Always Allow" trusts only that signed
             // binary (never the `security` tool, which would then open the item to any process that runs it).
@@ -75,65 +64,26 @@ public enum ResticEnv {
     /// once. Only macrest-run does this; the app goes through it (ResticBroker). A password *file* stays a file
     /// path for restic to read. Nothing is cached beyond the one run.
     public static func make(repo: Repo, base: [String: String], stored: StoredSecrets? = nil, readSlots: Bool = true) throws -> [String: String] {
+        if let issue = repo.argumentProblem { throw ResticError(message: issue) }
         var env = base
         for k in scrubbed { env.removeValue(forKey: k) }
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
-        env["RESTIC_REPOSITORY"] = repo.uri
+        env["RESTIC_REPOSITORY"] = try repo.mountedURI()
         env["RESTIC_PROGRESS_FPS"] = "2"
         switch repo.password {
         case .none:
             break
         case .stored:
-            env["RESTIC_PASSWORD"] = try SecretResolver.resolve(.stored, repoKey: repo.key, slot: "password", stored: stored?.password, readSlots: readSlots)
+            env["RESTIC_PASSWORD"] = try SecretResolver.resolve(.stored, keys: repo.slotKeys, slot: "password", stored: stored?.password, readSlots: readSlots)
         case .keychain, .command:
-            env["RESTIC_PASSWORD"] = try SecretResolver.resolve(repo.password, repoKey: repo.key, slot: "password", stored: nil)
+            env["RESTIC_PASSWORD"] = try SecretResolver.resolve(repo.password, keys: repo.slotKeys, slot: "password", stored: nil)
         case .file(let p):
             env["RESTIC_PASSWORD_FILE"] = (p as NSString).expandingTildeInPath
         }
         for (k, src) in repo.env.sorted(by: { $0.key < $1.key }) {
-            env[k] = try SecretResolver.resolve(src, repoKey: repo.key, slot: "env/" + k, stored: stored?.env[k], readSlots: readSlots)
+            env[k] = try SecretResolver.resolve(src, keys: repo.slotKeys, slot: "env/" + k, stored: stored?.env[k], readSlots: readSlots)
         }
         return env
-    }
-}
-
-/// Text form of a repo's environment, one `KEY=value` per line. A plain value is stored in macrest's
-/// Keychain item; `$keychain(service,account)`, `$cmd(command)` and `$file(path)` reference external sources.
-public enum EnvSpec {
-    public static func parse(_ text: String) -> (sources: [String: SecretSource], stored: [String: String]) {
-        var sources: [String: SecretSource] = [:], stored: [String: String] = [:]
-        for raw in text.split(separator: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
-            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
-            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            guard !key.isEmpty else { continue }
-            func inner(_ prefix: String) -> String? {
-                guard val.hasPrefix(prefix + "("), val.hasSuffix(")") else { return nil }
-                return String(val.dropFirst(prefix.count + 1).dropLast())
-            }
-            if let i = inner("$keychain") {
-                let parts = i.split(separator: ",", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                if parts.count == 2 { sources[key] = .keychain(service: parts[0], account: parts[1]); continue }
-            }
-            if let c = inner("$cmd") { sources[key] = .command(c); continue }
-            if let f = inner("$file") { sources[key] = .file(f); continue }
-            sources[key] = .stored
-            stored[key] = val
-        }
-        return (sources, stored)
-    }
-
-    public static func format(sources: [String: SecretSource], stored: [String: String]) -> String {
-        sources.sorted { $0.key < $1.key }.map { k, v in
-            switch v {
-            case .stored: return "\(k)=\(stored[k] ?? "")"
-            case .keychain(let s, let a): return "\(k)=$keychain(\(s),\(a))"
-            case .command(let c): return "\(k)=$cmd(\(c))"
-            case .file(let f): return "\(k)=$file(\(f))"
-            case .none: return "\(k)="
-            }
-        }.joined(separator: "\n")
     }
 }
 
@@ -173,10 +123,11 @@ public enum ResticBroker {
         }
         let stored = environment[storedKey].flatMap { try? JSONDecoder().decode(StoredSecrets.self, from: Data($0.utf8)) }
         guard let bin = Restic.locate(override: config.resticPath)?.path else { throw ResticError(message: "restic not found") }
-        let saved = config.repositories.contains { $0.key == repo.key && $0.flags == repo.flags }
+        let saved = config.saved(repo)
+        guard !repo.hasHooks, saved?.hasHooks != true else { throw PreflightError(Repo.reviewMessage) }
         var base = environment
         for k in [repoKey, storedKey] { base.removeValue(forKey: k) }
-        let env = try ResticEnv.make(repo: repo, base: base, stored: stored, readSlots: saved)
+        let env = try ResticEnv.make(repo: repo.filed(as: saved), base: base, stored: stored, readSlots: saved != nil)
         return (bin, [bin] + repo.flags + args, env)
     }
 

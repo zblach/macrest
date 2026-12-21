@@ -14,7 +14,7 @@ mkdir -p "$OUT"
 WINDOWS="$(mktemp -d)/windows"
 swiftc -O -o "$WINDOWS" scripts/windows.swift
 
-PLANS=$(/usr/bin/python3 -c 'import json,sys; print(" ".join(p["id"] for p in json.load(open(sys.argv[1]))["plans"]))' "$DEMO/config.json")
+PLANS=$(/usr/bin/python3 -c 'import json,sys; print(" ".join(p["name"] for p in json.load(open(sys.argv[1]))["plans"]))' "$DEMO/config.json")
 
 shoot() { # appearance target
   local mode=$1 target=$2 env=(--env "MACREST_HOME=$DEMO" --env "MACREST_APPEARANCE=$1")
@@ -27,6 +27,7 @@ shoot() { # appearance target
     repo-*)       env+=(--env "MACREST_EDIT_REPO=${target#repo-}") ;;                                     # new: repo-new
     repodetail-*) env+=(--env "MACREST_SELECT=repo:${target#repodetail-}") ;;
     ask-*)        env+=(--env "MACREST_ASK=${target#ask-}") ;;                                           # privacy sheet
+    review-*)     env+=(--env "MACREST_SELECT=${target#review-}" --env MACREST_REVIEW=1) ;;              # held removal
     readme-*)     env+=(--env "MACREST_SELECT=${target#readme-}" --env MACREST_CLEAN=1) ;;              # no demo banner
     *)            env+=(--env "MACREST_SELECT=$target") ;;
   esac
@@ -37,7 +38,7 @@ shoot() { # appearance target
   [[ $target == *-test ]] && sleep 6   # let Test Connection finish
   # Window captures only: nothing else on screen (dialogs, banners, other apps) can leak into a shot.
   # The colour key (a popover) and the editor (a sheet) are their own windows.
-  local which=id; [[ $target == legend || $target == edit-* || $target == repo-* || $target == ask-* ]] && which=popover
+  local which=id; [[ $target == legend || $target == edit-* || $target == repo-* || $target == ask-* || $target == review-* ]] && which=popover
   screencapture -x -o -l"$("$WINDOWS" "$which" macrest)" "$OUT/$mode-$target.png"
   echo "$OUT/$mode-$target.png"
 }

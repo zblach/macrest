@@ -201,7 +201,7 @@ The machine hostname moves with DHCP/DNS; a change would make every plan "overdu
 (default `host,paths`) into groups that never age out. So the install picks a name once (Bonjour `LocalHostName`, which
 is already the short form, else a random `mac-xxxxxx`) and keeps it in `identity.json` for its lifetime. Every backup passes
 `--host <name>`; freshness and the Snapshots filter match `name` plus `knownHosts` (the pre-pin machine hostname, and
-every earlier name after a rename in Settings). Forget runs with `--host` for each of those and `--group-by tags`, so
+every earlier name after a rename in Settings). Forget runs with `--host` for each of those and as one group (`--group-by ''` since 37), so
 hostname history and paths edits stay one retention group. Nothing resolves this name; it is only snapshot metadata.
 Also from the same review: every run holds an idle-sleep assertion until it ends (no setting; lid close still sleeps); agents are
 only synced from an app in /Applications or ~/Applications (never a translocated or build copy); sync defers an
@@ -343,8 +343,9 @@ The source of truth is the intents and the execution log (16, 17). What a reposi
 observation, a fact like any other: "at T, plan P had N matching snapshots, the newest at X" (`observations`, insert only).
 - **macrest-run writes one at the end of every successful backup**, listing snapshots with the secrets it already holds
   for that run (24). The app writes one whenever the user lists snapshots (Snapshots tab).
-- **The app's health, overdue alarm and counts are computed from the log only**: the latest observation, or a later
-  successful run (which always ends in a snapshot), whichever is newer. Shown as "17 snapshots · as of today 03:30".
+- **Execution and protection are independent.** A listing updates every plan sharing the destination in one transaction.
+  The newest matching snapshot in that listing determines freshness. An empty listing can invalidate an earlier
+  success. A failed listing preserves the last known snapshot and marks current protection unknown.
 - **Launch, wake and saving a plan or repository make no restic calls and read no secrets.** Snapshots are fetched live
   only when the user opens something that needs them (Snapshots tab, restore, check, Test Connection), through
   macrest-run, and kept in memory for the session.
@@ -363,6 +364,9 @@ still be saved deliberately. Any edit makes the light untested again.
 
 ## 28. Privacy prompts belong to preflight, and to macrest-run
 macOS privacy (TCC) prompts must never appear in the middle of a transfer.
+- Pressing Test runs interactive preflight directly. Saving unchanged inputs after testing does not offer a second
+  test. Before showing access advice for a new untested backup or Back Up Now, a fresh runner checks Full Disk
+  Access. Only interactive preflight touches protected source folders to request individual folder grants.
 - **macrest-run answers for itself.** When the app starts macrest-run (restore and the other restic calls, Test for a
   repository or a plan, Initialize, a demo-mode run) it does so with responsibility disclaimed (posix_spawn +
   `responsibility_spawnattrs_setdisclaim`), so prompts name macrest-run and grants attach to it: the same signed binary
@@ -399,6 +403,9 @@ macOS privacy (TCC) prompts must never appear in the middle of a transfer.
   without a percentage until restic's totals are final (`seconds_remaining` appears only then), "Checking X against the
   repository · Y new so far", read rate, new-data rate, files/s, the current file, and on click the last 20
   new/modified/error lines. The bar never goes backwards.
+- The floating toast keeps scanning to two lines with the file count and bytes found. The status card retains
+  historical estimates, change estimates and rates. A cancelled backup shows elapsed runtime from its recorded
+  start and finish times, even after relaunch.
 - **The freeze**: Foundation's `FileHandle.bytes` serves every reader in a process from one serial queue, so restic's
   silent stderr starved its stdout until restic exited (the jump when X was pressed). Pipes are now read on their own
   threads. macrest-run also rewrites the live file every second, and the app re-reads it while a run is active.
@@ -435,13 +442,47 @@ journal (NFS, SMB, anylinuxfs), or no answer within 10 s. An estimate only: rest
 - **One writer per repository**: backup and forget/prune of plans sharing a repository take turns under a kernel lock;
   the waiting one shows "Waiting for <plan> to finish with <repository>" and gives up after 3 h (couldn't start).
 
+## 38. Retention is previewed, and unusual removals wait for a person
+Removing snapshots can't be undone. Every cleanup starts as `restic forget --dry-run --json`, and what it then removes
+is exactly the snapshots that dry run named, by id. It is **held** instead when it is the first removal since the plan
+got its id (37 changed the grouping), or when it would remove more than 3 snapshots and more than a fifth of the plan's.
+- Held is a heads-up on a successful backup, not a failure: nothing halts or retries, one notification. The list is a
+  `retention_preview` event; the app shows it with Remove, Keep All and Pause Retention, or Decide Later.
+- The answer is a `retention_decision` event naming the preview. Confirming covers the listed snapshots only and starts
+  cleanup at once. If even one extra snapshot would be removed, the updated list needs confirmation.
+  Applying retention consumes the confirmation. Keeping sets the plan's `retentionPaused`.
+- A partial backup defers retention, including queued retries, until the next complete backup of that plan
+  to that repository. Changing destinations leaves outstanding cleanup with its original repository.
+- `retention_applied` records what each cleanup removed. A dry run macrest can't read removes nothing.
+
+## 37. Identity is generated, never typed
+Nothing the user enters is used as a unique key. Every plan and repository gets a UUID once, kept in `config.json`;
+its name is a label that can change at any time. Keyed on the id: history rows (`plan_id`, `repo_key`), slot claims,
+the run lock and live file, logs, the Back Up Now marker, macrest's own Keychain slots (`<repository id>/password`,
+`<repository id>/env/<NAME>`), notification routing, and restic's tag.
+- **restic tags**: a snapshot gets `plan-id:<uuid>` (what health, counts and retention match on) and `plan:<name>`, a
+  label for people that nothing matches on. Snapshots from before ids carry only `plan:<old name>`; the plan remembers
+  that name (`legacyNames`) and it counts only on snapshots without any `plan-id:` tag. If a new plan reuses such a
+  name, its snapshots don't get the label, so the older plan's `forget --tag plan:<old name>` can't reach them.
+- **Retention is one group per plan** (`--group-by ''`, filtered by the plan's tags and this install's hosts). It was
+  grouped by tags, so a rename, or a change to the extra tags, would have split off a group that never ages out.
+- **Conversion**: the first macrest-run command that writes gives an earlier build's plans and repositories their ids.
+  The log is write-once, so its rows aren't touched: `identity` events (`kind`, `was`, `id`) say what each old key is
+  now, and every read maps through them. They are written before the config is saved, so an interrupted conversion, or
+  an old config put back, ends with the same ids. It waits while a backup runs under its old name. The earlier config
+  stays as `config-before-ids.json`. Keychain values are copied to the new slot when first read; the old ones stay
+  until the repository is deleted.
+- **Names** only have to be tellable apart (unique ignoring case, one line). The command line takes an id, a name or
+  the pre-id name. A rename is recorded as a `renamed` event; runs keep the name they ran under.
+- **Kept on the location, on purpose**: the per-repository locks (one writer, shared setup and teardown) use a hash of
+  the location. They guard the physical place rather than identify an object, and must hold when two repositories in
+  macrest point at the same one.
+
 ## 36. A curated exclude preset ships with the app
 `Resources/excludes/macos-home.txt` (versioned in its header, a reason per entry, `$HOME`-relative patterns that restic
-expands) lists what a home folder holds that is cache, rebuildable or a cloud placeholder. A plan names the preset and
-may turn entries off (`presetDisabled`); restic reads the bundled file, or a filtered copy when entries are off, so
-improvements arrive with app updates. New plans whose source is a home folder get it; the earlier default excludes
-(CloudStorage, Mobile Documents, Biome) are entries of it. Verified against restic: `$HOME` and `*` expand, and nothing
-under an excluded folder is read.
+expands) supplies opt-in suggestions. The editor stores selected patterns so updates cannot silently add exclusions.
+Existing preset references keep their disabled entries until edited. Failure to prepare a filtered legacy preset
+stops the backup. Marked-cache handling is independent of the list.
 
 ## 35. The app is a renderer: Status and Commands live in MacrestCore (amends 20)
 "Half coupled means coupled." Everything a front end shows is `Status`, pure functions in MacrestCore from config +
@@ -510,3 +551,18 @@ Still open:
 - Importing a Backrest config. Adopting snapshots from other hosts (parked: count for health, never prune, explicit).
 - History roll-over to sealed yearly archives (33).
 - The maintainer's own setup is the first acceptance test; macrest stays general (no hardcoded B2, ZFS or 1Password).
+
+## 39. Backups first, reusable destinations and explicit availability
+
+This supersedes the hook lifecycle in 23 and 25 and the sidebar in 29. New Backup owns source selection,
+destination selection and scheduling. Destinations lists saved connections and the backups affected by edits.
+Removing a shared connection requires moving or removing its backups first. The stored identifiers and restic
+tags stay the same.
+
+macrest cannot reliably undo an arbitrary mount script after a crash. Legacy script text remains available for
+review. Until explicit removal, scheduling, cleanup and backup execution are blocked. The system or the user
+owns mounting. Password and credential providers remain independent.
+
+The writer lock covers preflight through the final listing. Cleanup publishes a process marker while active
+and removes it after releasing the writer. A confirmed preview and its pending cleanup are written in one
+transaction, so accepting a removal cannot make it look finished.

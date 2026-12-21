@@ -12,10 +12,11 @@ public final class SpawnedProcess: @unchecked Sendable {  // immutable fields + 
     public let stdout: FileHandle
     public let stderr: FileHandle
     private let exitStream: AsyncStream<Int32>
-    /// Started as the leader of its own process group: stop() then reaches its children too (restic's ssh/rclone,
-    /// whatever a setup command started).
+    /// Started as the leader of its own process group: stop() then reaches its children too (restic's ssh/rclone).
     public let ownGroup: Bool
     private let exited = Locked(false)
+    private let code = Locked<Int32?>(nil)
+    private let exitSignal = DispatchSemaphore(value: 0)
 
     private init(pid: pid_t, stdout: FileHandle, stderr: FileHandle, exits: AsyncStream<Int32>, ownGroup: Bool) {
         self.pid = pid; self.stdout = stdout; self.stderr = stderr; self.exitStream = exits; self.ownGroup = ownGroup
@@ -86,11 +87,13 @@ public final class SpawnedProcess: @unchecked Sendable {  // immutable fields + 
         let (exits, cont) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let sp = SpawnedProcess(pid: pid, stdout: out.fileHandleForReading, stderr: err.fileHandleForReading, exits: exits,
                                 ownGroup: newProcessGroup)
-        DispatchQueue.global().async { [exited = sp.exited] in
+        DispatchQueue.global().async { [exited = sp.exited, saved = sp.code, signal = sp.exitSignal] in
             var status: Int32 = 0
             while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            exited.with { $0 = true }
             let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+            saved.with { $0 = code }
+            exited.with { $0 = true }
+            signal.signal()
             cont.yield(code); cont.finish()
         }
         return sp
@@ -114,6 +117,54 @@ public final class SpawnedProcess: @unchecked Sendable {  // immutable fields + 
     }
 
     public func terminate() { stop() }
+
+    /// Blocks until the child exits or `timeout` passes; nil on timeout. For synchronous callers that must not depend on
+    /// the cooperative pool (a Task could starve behind the blocked thread).
+    public func waitSync(timeout: TimeInterval) -> Int32? {
+        guard exitSignal.wait(timeout: .now() + timeout) == .success else { return nil }
+        exitSignal.signal()  // later calls return at once
+        return code.with { $0 }
+    }
+
+    public struct Captured: Sendable {
+        public let status: Int32
+        public let stdout: Data
+        public let timedOut: Bool
+    }
+
+    /// The one way macrest runs a short helper to completion (`/bin/sh -c` secret commands, `ssh -G`, `df`,
+    /// `restic version`, `launchctl`). Own process group, so the deadline takes the whole tree: killing only the leader
+    /// would leave a grandchild holding stdout and the read would never end. stderr is drained and dropped. Output is
+    /// capped at `limit` bytes. On timeout it returns without waiting for the pipes (a process stuck in the kernel on a
+    /// dead mount can't be killed, and nothing should wait on it).
+    public static func capture(_ path: String, _ args: [String],
+                               env: [String: String] = ProcessInfo.processInfo.environment,
+                               timeout: TimeInterval, limit: Int = 4 << 20) throws -> Captured {
+        let sp = try launch(path, args, env: env, disclaimResponsibility: false, newProcessGroup: true)
+        let out = Locked(Data())
+        let drained = DispatchSemaphore(value: 0)
+        for (handle, keep) in [(sp.stdout, true), (sp.stderr, false)] {
+            Thread.detachNewThread {
+                let fd = handle.fileDescriptor
+                var buf = [UInt8](repeating: 0, count: 65536)
+                while true {
+                    let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, 65536) }
+                    if n < 0 && errno == EINTR { continue }
+                    if n <= 0 { break }
+                    if keep { out.with { d in if d.count < limit { d.append(contentsOf: buf[0..<min(n, limit - d.count)]) } } }
+                }
+                withExtendedLifetime(sp) {}  // keeps the fd open until this read ends (no reuse under us)
+                drained.signal()
+            }
+        }
+        guard let status = sp.waitSync(timeout: timeout) else {
+            sp.stop(grace: 1)
+            return Captured(status: -1, stdout: out.with { $0 }, timedOut: true)
+        }
+        // After a normal exit the pipes close at once, unless a daemon it left behind still holds them: don't wait long.
+        _ = drained.wait(timeout: .now() + 2); _ = drained.wait(timeout: .now() + 2)
+        return Captured(status: status, stdout: out.with { $0 }, timedOut: false)
+    }
 
     /// The exit status (128 + signal when killed). Call once.
     public func wait() async -> Int32 {

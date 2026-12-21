@@ -18,13 +18,11 @@ public final class BackupRunner {
     /// The plan is (still) halted after this run and it wasn't manual: don't toast or notify.
     public private(set) var quiet = false
     public private(set) var manual = false
-    /// Whether a presenter (the macrest app) is running to show the pre-start prompt. Without one, don't ask.
-    public var presenterRunning: () -> Bool = { false }
 
     /// The scheduled intent the tick claimed for this run (`--intent`); nil for a run asked for by hand.
     public var intentID: Int64?
 
-    public init(planID: String, intentID: Int64? = nil) { self.planID = planID; self.intentID = intentID }
+    public init(planID: String, intentID: Int64? = nil, manual: Bool = false) { self.manual = manual && intentID == nil; self.planID = planID; self.intentID = intentID }
 
     /// Graceful stop: asks restic to terminate; the run is recorded as cancelled.
     public func requestStop() {
@@ -34,7 +32,8 @@ public final class BackupRunner {
     }
 
     private func handleProgress(_ p: BackupProgress) {
-        guard !finished else { return }
+        guard !finished, tracker != nil else { return }
+        if let next = p.phase, phase != next { phase = next; logLine("· " + next.label); flushLog() }
         status?.progress = p
         if let s = status { RunFiles.write(s) }
         progressHandler?(p)
@@ -43,7 +42,7 @@ public final class BackupRunner {
     /// Full text of this run, stored with its history row.
     private func logText(_ rec: OperationRecord, detail: String) -> String {
         let f = ISO8601DateFormatter()
-        var text = "macrest backup · plan \(planID)\nstarted: \(f.string(from: rec.start))\nended:   \(f.string(from: rec.end ?? Date()))\nstatus:  \(rec.status.rawValue)\n"
+        var text = "macrest backup · plan \(rec.title) (\(planID))\nstarted: \(f.string(from: rec.start))\nended:   \(f.string(from: rec.end ?? Date()))\nstatus:  \(rec.status.rawValue)\n"
         text += "macrest: \(BuildInfo.summary)\nrestic:  \(rec.restic ?? "not found")\n"
         for n in logNotes { text += n + "\n" }
         text += "\n\(rec.message)\n"
@@ -60,12 +59,14 @@ public final class BackupRunner {
     /// a hand-edited config). Returns the restic binary.
     static func validate(_ plan: Plan?, planID: String, config: Config) throws -> (Plan, URL) {
         guard let plan = plan else { throw ResticError(message: "Unknown plan “\(planID)”") }
-        guard !plan.repo.uri.isEmpty else { throw ResticError(message: "Plan “\(plan.id)” has no repository configured.") }
-        guard !plan.paths.isEmpty else { throw ResticError(message: "Plan “\(plan.id)” has nothing to back up.") }
+        guard !plan.repo.hasHooks else { throw PreflightError(Repo.reviewMessage) }
+        guard !plan.repo.uri.isEmpty else { throw ResticError(message: "Plan “\(plan.name)” has no repository configured.") }
+        guard !plan.paths.isEmpty else { throw ResticError(message: "Plan “\(plan.name)” has nothing to back up.") }
         guard let bin = Restic.locate(override: config.resticPath) else {
             throw ResticError(message: "restic not found. Install it (brew install restic) or set its path in macrest Settings.")
         }
-        return (plan, bin)
+        if let problem = Plan.flagProblem(plan.backupFlags) { throw ResticError(message: problem) }
+        return (plan.usesVolume ? try MountedVolumes.current().resolved(plan) : plan, bin)
     }
 
     /// restic with the repository's secrets read now, once. A secret that can't be read means the run couldn't start.
@@ -82,15 +83,13 @@ public final class BackupRunner {
 
     /// restic's live activity for the heartbeat to publish even when restic is quiet (a long file, a slow network).
     private var tracker: ActivityTracker?
-    private var heartbeat: Task<Void, Never>?
     /// Facts for the run's log (the parent snapshot chosen, …).
     private var logNotes: [String] = []
-    /// The log as it happens, appended in bounded `log_chunk` events (every 64 KB, 10 s, and each phase change), so a
+    /// The log as it happens, appended in bounded `log_chunk` events (every 64 KB or each phase change), so a
     /// run that dies keeps what it had done (DECISIONS 33).
     private var pendingLog = ""
     private var chunkSeq = 0
-    private var lastFlush = Date()
-    private var phase: String?
+    private var phase: BackupPhase?
     private var attemptID: UUID?
 
     private func note(_ s: String) { logNotes.append(s); logLine(s) }
@@ -100,25 +99,27 @@ public final class BackupRunner {
     }
     private func flushLog() {
         guard !pendingLog.isEmpty, let id = attemptID else { return }
-        History.logChunk(attempt: id, planID: planID, seq: chunkSeq, phase: phase, text: pendingLog)
-        chunkSeq += 1; pendingLog = ""; lastFlush = Date()
+        History.logChunk(attempt: id, planID: planID, seq: chunkSeq, phase: phase?.rawValue, text: pendingLog)
+        chunkSeq += 1; pendingLog = ""
     }
     private static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f }()
-    /// The repository's shared setup, held from the halt probe (if it passed) through the end of the run.
-    private var repoUse: RepoUse?
 
-    private func setStep(_ step: Preflight.Step?) { setStepText(step?.label) }
-
-    private func setStepText(_ text: String?) {
-        if let t = text, t != phase { phase = t; logLine("· " + t); flushLog() }
+    private func setStep(_ step: BackupPhase?) {
+        if let step, step != phase { phase = step; logLine("· " + step.label); flushLog() }
         guard var s = status else { return }
-        s.step = text
+        s.progress = nil
+        if let step {
+            var p = BackupProgress()
+            p.phase = step
+            s.progress = p
+        }
         status = s
         RunFiles.write(s)
+        if let p = s.progress { progressHandler?(p) }
     }
 
     /// Returns nil, logging nothing, when this plan is already running, or (with `quietSkip` set) when it is
-    /// halted and still couldn't start (setup and preflight are re-run quietly, then torn down).
+    /// halted and still couldn't start (preflight runs quietly).
     public func run(onStart: ((OperationRecord) -> Void)? = nil,
                     onProgress: ((BackupProgress) -> Void)? = nil) async -> OperationRecord? {
         guard let l = RunLock.tryAcquire(AppPaths.lock(planID)) else { return nil }
@@ -127,8 +128,16 @@ public final class BackupRunner {
 
         let config = ConfigStore.load()
         let plan = config.plans.first { $0.id == planID }
-        manual = ManualRun.consume(planID)
-        let priorFailures = HaltPolicy.consecutiveFailures(planID: planID, in: History.load())
+        if let name = plan?.missingVolume {
+            quietSkip = PlanHealth.waiting(name).text
+            lock = nil
+            return nil
+        }
+        let projection = History.projection()
+        let inputs = StatusInputs(config: config, projection: projection, intents: History.intents(planID: planID))
+        let state = plan.map { inputs.state($0) }
+        if let intentID, state?.obligation.intentID != intentID { lock = nil; return nil }
+        let priorFailures = state?.failures ?? 0
         if priorFailures >= HaltPolicy.threshold, !manual, let plan = plan,
            let problem = await haltProbe(plan, config: config) {
             quietSkip = "halted after \(priorFailures) failed runs; still unavailable: \(problem)"
@@ -137,30 +146,22 @@ public final class BackupRunner {
         }
         // The pre-start question is the tick's, 5 minutes ahead (DECISIONS 20); a run starts decided.
         // What was wanted: the tick's claimed slot, or (asked for by hand) this backup, now.
-        let intent = intentID ?? History.intent(planID: planID, repoKey: plan?.repo.key ?? "", manual: manual)
-        var rec = OperationRecord(kind: .backup, planID: planID, repoID: plan?.repo.key ?? "", title: planID)
+        let intent = intentID ?? History.intent(planID: planID, repoKey: plan?.repo.ident ?? "", manual: true)
+        var rec = OperationRecord(kind: .backup, planID: planID, repoID: plan?.repo.ident ?? "", title: plan?.displayTitle ?? planID)
         rec.pid = getpid()
+        rec.intentID = intent
         rec.restic = Restic.describe(override: config.resticPath)
-        History.append(rec, intent: intent)
+        guard intent != nil, History.append(rec, intent: intent) else {
+            rec.status = .couldntStart
+            rec.message = CopyText.get("history.startFailed", "Cannot record backup in history")
+            rec.end = Date()
+            lock = nil
+            return rec
+        }
         attemptID = rec.id
         let st = RunStatus(opID: rec.id, planID: planID, pid: getpid(), start: rec.start)
         status = st
         RunFiles.write(st)
-        // The live file is rewritten at least once a second, so the app's card never sits on stale numbers.
-        heartbeat = Task { @MainActor [weak self] in
-            while let self = self, !self.finished, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !self.finished else { break }
-                if let t = self.tracker {
-                    let snap = t.snapshot
-                    self.status?.progress = snap
-                    // restic's own phases (scanning, uploading, saving) go into the log as they change, too
-                    if let ph = snap.phase, ph != self.phase { self.phase = ph; self.logLine("· " + ph); self.flushLog() }
-                }
-                if let s = self.status { RunFiles.write(s) }
-                if Date().timeIntervalSince(self.lastFlush) >= 10 { self.flushLog() }
-            }
-        }
         progressHandler = onProgress
         onStart?(rec)
 
@@ -172,14 +173,14 @@ public final class BackupRunner {
                 guard let self = self, !self.finished, !Task.isCancelled else { return }
                 self.status?.overranAt = Date()
                 if let s = self.status { RunFiles.write(s) }
-                Notifier.post("Backup is taking longer than its schedule: \(plan.id)",
+                Notifier.post("Backup is taking longer than its schedule: \(plan.name)",
                               "Still running after \(Self.span(period)); scheduled runs are skipped until it finishes.")
             }
         }
 
         // Idle sleep mid-run would stall restic and end the run as interrupted. Released when the run ends
         // or the process dies; it does not stop a lid-close sleep.
-        let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "macrest backup \(planID)")
+        let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "macrest backup \(plan?.name ?? planID)")
         defer { ProcessInfo.processInfo.endActivity(awake) }
         let host = HostIdentity.current()
 
@@ -187,125 +188,91 @@ public final class BackupRunner {
         do {
             let (plan, bin) = try Self.validate(plan, planID: planID, config: config)
             let repo = plan.repo
-            // Preflight (DECISIONS 23): setup first, since the checks after it can only pass once it has run.
-            // Setup belongs to the repository and is shared with other runs using it (DECISIONS 25).
-            if repoUse == nil {
-                if plan.repo.hasHooks { setStep(.setup) }
-                repoUse = try await RepoUse.acquire(plan.repo, planID: planID, job: job)
+            // Even cat config takes a restic lock. Serialize before probing, through the final listing.
+            let writer = try await RepoWriteLock.acquire(repo, planName: plan.name, job: job) { [weak self] holder in
+                self?.setStep(holder == "cleanup" ? .waitingCleanup : .waitingBackup)
             }
-            // Secrets are read once per run, after setup (a password file may live on what setup mounts) and reused
-            // by every restic call below (DECISIONS 24).
+            defer { withExtendedLifetime(writer) {} }
+            if job.cancelled { throw CancellationError() }
+            setStep(.destination)
             let restic = try await Self.resolved(bin, plan.repo)
             // Back Up Now is watched, so it may show macOS's one folder prompt before the transfer; a scheduled run never does.
-            if let problem = await Preflight.checks(plan, restic: restic, job: job, interactive: manual, step: { [weak self] in self?.setStep($0) }) {
+            if let problem = await Preflight.checks(plan, restic: restic, job: job, interactive: manual, access: { rec.accessIssue = $0 }, step: { [weak self] in self?.setStep($0) }) {
                 throw PreflightError(problem)
             }
             if job.cancelled { throw CancellationError() }
             // Compare against the newest snapshot from any of this install's names with exactly these paths, so a
             // rename or an earlier script's snapshots don't make restic re-read everything (DECISIONS 30).
-            // Heads-ups (sparse images, other volumes): noted in the run, never stopping it.
-            setStep(.headsUp)
-            let headsUps = HeadsUp.summary(HeadsUp.scan(plan, budget: 10).items)
-            logNotes += headsUps.map { "heads-up: " + $0 }
             setStep(.parent)
-            let existing = (try? await restic.snapshots(repo: repo)) ?? []
+            let existing: [Snapshot]
+            do { existing = try await restic.snapshots(repo: repo) }
+            catch {
+                note("parent: snapshot listing unavailable, continuing without an explicit parent")
+                existing = []
+            }
             let parent = ParentSelection.choose(plan, snapshots: existing, hosts: host.all)
             note("parent: " + ParentSelection.describe(parent))
-            let expected = RunStats.expectation(History.recentStats(planID: plan.id))
-            // What changed since the last run, from the FSEvents journal; history's typical amount when it can't say.
-            var expectedNew = expected?.new, basis: String? = expected == nil ? nil : "typical"
-            if let mark = History.latestMark(planID: plan.id) {
-                setStep(.churn)
-                if let churn = Churn.estimate(plan, since: mark) {
-                    expectedNew = churn.bytes
-                    basis = "\(churn.files) file\(churn.files == 1 ? "" : "s") changed since the last run"
-                    note("changes since the last run: \(churn.files) files, \(ActivityTracker.size(churn.bytes)) in \(churn.directories) folders")
-                } else {
-                    note("changes since the last run: unknown (journal unavailable), using history")
-                }
-            }
+            let stats = History.recentStats(planID: plan.id)
+            let expected = RunStats.expectation(stats)
+            let durations = stats.map(\.duration).filter { $0 > 0 }.sorted()
             let tracker = ActivityTracker(parent: ParentSelection.describe(parent), expectedTotalBytes: expected?.total,
-                                          expectedNewBytes: expectedNew, expectedNewBasis: basis)
-            let startMark = Churn.mark(plan.paths)
-            self.tracker = tracker
-            // One writer per repository: wait for another plan's backup or prune on it to finish.
-            let writeLock = try await RepoWriteLock.acquire(repo, planID: plan.id, job: job) { [weak self] holder in
-                self?.setStepText("Waiting for \(holder) to finish with \(repo.displayName)")
+                                          expectedNewBytes: expected?.new, expectedNewBasis: "typical",
+                                          usualSeconds: durations.count >= 3 ? durations[durations.count / 2] : nil)
+            if let original = config.plans.first(where: { $0.id == plan.id }), original.usesVolume {
+                guard try MountedVolumes.current().resolved(original).paths == plan.paths,
+                      try repo.mountedURI() == restic.env?["RESTIC_REPOSITORY"] else { throw PreflightError("Drive changed during preparation") }
             }
+            self.tracker = tracker
             setStep(nil)
-            let sum = try await restic.backup(plan: plan, host: host.name, repo: repo, job: job, parent: parent?.id, tracker: tracker) { [weak self] p in
+            let sum = try await restic.backup(plan: plan, others: config.plans, host: host.name, repo: repo, job: job, parent: parent?.id, tracker: tracker) { [weak self] p in
                 Task { @MainActor in self?.handleProgress(p) }
+            }
+            self.tracker = nil
+            let unreadable = tracker.snapshot.errors ?? 0
+            rec.summary = Scrubber.current.scrub(sum.text)
+            let partial = sum.incomplete || unreadable > 0
+            rec.partial = partial
+            guard History.saved(rec, snapshot: sum.snapshotId, partial: partial) else {
+                throw PreflightError(CopyText.get("history.saveFailed", "Cannot record saved snapshot"))
             }
             History.recordStats(RunStats(planID: plan.id, at: Date(), totalFiles: sum.totalFiles, totalBytes: sum.totalBytesProcessed,
                                          dataAdded: sum.dataAdded, duration: sum.totalDuration))
-            History.recordMark(planID: plan.id, startMark)
             detail = sum.stderr
-            let msg = sum.text
-            var warnings: [String] = []
-            let unreadable = tracker.snapshot.errors ?? 0
-            if unreadable > 0 || sum.incomplete {
-                warnings.append(unreadable > 0 ? "\(unreadable) file\(unreadable == 1 ? "" : "s") unreadable" : "some files unreadable")
-            }
-            if !plan.retention.isEmpty {
-                setStep(.retention)
-                do {
-                    // A restic killed earlier can leave a stale lock that blocks prune's exclusive lock: clear stale
-                    // ones (never live ones) first. forget itself waits for live locks (--retry-lock).
-                    try? await restic.unlockStale(repo: repo, job: job)
-                    try await restic.forget(plan: plan, hosts: host.all, repo: repo, job: job)
-                    if CleanupState.pending(History.cleanupEvents(repoKey: repo.key)).contains(where: { $0.planID == plan.id }) {
-                        History.cleanup(CleanupEvent(planID: plan.id, repoKey: repo.key, at: Date(), kind: .done))
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // Failed after success: the snapshot is saved; only cleanup isn't done.
-                    let reason = error.localizedDescription.split(separator: "\n").first.map(String.init) ?? ""
-                    let short = reason.contains("locked") ? "repository locked by another process" : reason
-                    warnings.append(RunMessage.cleanupPrefix + short + " · retrying on its own")
-                    note("cleanup failed: " + reason)
-                    // Retried by the repository's cleanup agent, not by the next backup.
-                    History.cleanup(CleanupEvent(planID: plan.id, repoKey: repo.key, at: Date(), kind: .pending, reason: short))
-                }
-            }
-            withExtendedLifetime(writeLock) {}
-            warnings += logNotes.filter { $0.hasPrefix("heads-up: ") }.map { String($0.dropFirst("heads-up: ".count)) }
+            let msg = rec.summary ?? CopyText.get("run.saved", "Snapshot saved")
+            if plan.prunes && !sum.incomplete && unreadable == 0 { setStep(.retention) }
+            let warnings = try await Cleanup.afterBackup(plan, hosts: host.all, restic: restic, job: job,
+                                                         incomplete: sum.incomplete, unreadable: unreadable, note: note,
+                                                         reclaim: { self.setStep(.reclaiming) })
+            rec.warnings = warnings.map { Scrubber.current.scrub($0) }
+            rec.summary = msg
+            rec.cleanupWarning = !warnings.isEmpty && !sum.incomplete && unreadable == 0
             rec.status = .success
             rec.message = RunMessage.compose(msg, warnings: warnings)
 
             // Record what the repository now shows for this plan, with the secrets already in hand, so the app can show
             // health and counts from the log without ever reading a secret at launch (DECISIONS 26).
+            setStep(.refreshing)
             if let snaps = try? await restic.snapshots(repo: repo) {
-                History.observe(FreshnessCheck.observation(plan, snapshots: snaps, hosts: host.all))
+                History.observeListing(snaps, repo: repo, plans: config.plans, hosts: host.all)
+            } else {
+                History.listingFailed(repo, plans: config.plans)
             }
         } catch {
-            if job.cancelled || error is CancellationError {
+            if let summary = rec.summary {
+                rec.savedWithWarning(summary, error is CancellationError ? .cleanupCancelled : .historyUnavailable)
+            } else if job.cancelled || error is CancellationError {
                 rec.status = .cancelled
-                rec.message = "Cancelled"
+                rec.message = CopyText.get("run.cancelled", "Cancelled")
             } else if let e = error as? PreflightError {
                 rec.status = .couldntStart
                 rec.message = e.message
-                // Setup output arrives before the secrets are read; read them now (still once per run) so it is
-                // scrubbed by value before anything is written. If they can't be read, patterns still apply.
-                if Scrubber.current.secrets.isEmpty, let p = plan, let (vp, bin) = try? Self.validate(p, planID: planID, config: config) {
-                    _ = try? await Self.resolved(bin, vp.repo)
-                }
             } else {
                 rec.status = .failed
                 rec.message = error.localizedDescription
                 detail = (error as? ResticError)?.detail ?? ""
             }
         }
-        // Leaving the repository: the last run using it tears down, whatever the outcome. (A failed setup has
-        // already torn down inside acquire.)
-        if repoUse?.repo.hasHooks == true { setStep(.teardown) }
-        if let use = repoUse, let note = await use.release(planID: planID) {
-            rec.message += (rec.message.isEmpty ? "" : " · ") + note
-        }
-        repoUse = nil
-
         finished = true
-        heartbeat?.cancel()
         transition = HaltPolicy.transition(priorFailures: priorFailures, status: rec.status)
         quiet = !manual && priorFailures >= HaltPolicy.threshold && [.failed, .couldntStart].contains(rec.status)
         overrunTask?.cancel()
@@ -314,38 +281,34 @@ public final class BackupRunner {
         rec.message = Scrubber.current.scrub(rec.message)
         detail = Scrubber.current.scrub(detail)
         flushLog()
-        History.append(rec, log: logText(rec, detail: detail))
+        if !History.append(rec, log: logText(rec, detail: detail)) {
+            let warning = BackupNotice.finishNotRecorded.text
+            if let summary = rec.summary { rec.savedWithWarning(summary, .finishNotRecorded) }
+            else { rec.message = warning + " · " + rec.message }
+            Notifier.post(CopyText.get("history.unavailable", "Backup history unavailable"), warning)
+        }
         RunFiles.remove(planID)
         lock = nil
         return rec
     }
 
-    /// A halted plan's quiet tick: setup + preflight without recording anything. nil means it would start now, and the
-    /// repository stays joined for the real run; otherwise the problem, after leaving (and tearing down if last).
     private func haltProbe(_ plan: Plan, config: Config) async -> String? {
         guard let (plan, bin) = try? Self.validate(plan, planID: planID, config: config) else { return nil }
-        let use: RepoUse
-        do { use = try await RepoUse.acquire(plan.repo, planID: planID, job: job) } catch { return error.localizedDescription }
-        var problem: String?
         do {
-            problem = await Preflight.checks(plan, restic: try await Self.resolved(bin, plan.repo), job: job)
-        } catch {
-            problem = error.localizedDescription
-        }
-        if problem != nil { _ = await use.release(planID: planID) } else { repoUse = use }
-        return problem
+            let writer = try await RepoWriteLock.acquire(plan.repo, planName: plan.name, timeout: 0, job: job)
+            defer { withExtendedLifetime(writer) {} }
+            return await Preflight.checks(plan, restic: try await Self.resolved(bin, plan.repo), job: job)
+        } catch { return error.localizedDescription }
     }
 
-    /// `macrest-run preflight <plan>`: the preamble without restic and without a history row. Leaves the machine as it
-    /// found it: the setup command runs, and so does the teardown. Returns a process exit code.
     /// `edited`: a plan from the editor that may not be saved yet (`macrest-run preflight -`); its repository must be.
     public static func preflight(planID: String, edited: Plan? = nil, report unscrubbed: (String) -> Void) async -> Int32 {
-        // Hook output and errors are printed to the app: scrubbed like anything written.
         func report(_ line: String) { unscrubbed(Scrubber.current.scrub(line)) }
         let lockName = planID.isEmpty ? "preflight-unsaved" : planID
         guard let lock = RunLock.tryAcquire(AppPaths.lock(lockName)) else {
-            report("A backup of \(planID) is running; preflight skipped.")
-            return 0
+            let reason = "A backup is running. Try again when it finishes."
+            report(edited == nil ? reason : RunnerEvent.failure(reason, nil).line)
+            return 1
         }
         defer { withExtendedLifetime(lock) {} }
         let config = ConfigStore.load()
@@ -353,77 +316,29 @@ public final class BackupRunner {
         if edited != nil, let r = config.repository(found?.repositoryID ?? "") { found?.repo = r }
         let plan: Plan, bin: URL
         do { (plan, bin) = try validate(found, planID: planID, config: config) } catch {
-            report("Invalid: \(error.localizedDescription)")
+            report(edited == nil ? "Invalid: \(error.localizedDescription)" : RunnerEvent.failure(error.localizedDescription, nil).line)
             return 2
         }
         var problem: String?
-        var use: RepoUse?
+        var accessIssue: AccessIssue?
         do {
-            if plan.repo.hasHooks { report(Preflight.Step.setup.label) }
-            use = try await RepoUse.acquire(plan.repo, planID: planID)
-            problem = await Preflight.checks(plan, restic: try await resolved(bin, plan.repo), interactive: true) { report($0.label) }
+            let writer = try await RepoWriteLock.acquire(plan.repo, planName: plan.name, timeout: 5)
+            defer { withExtendedLifetime(writer) {} }
+            let restic = try await resolved(bin, plan.repo)
+            problem = await Preflight.checks(plan, restic: restic, interactive: true, access: { accessIssue = $0 }, step: { report(edited == nil ? $0.label : RunnerEvent.phase($0).line) })
             if problem == nil {
-                report("Preflight · looking for sparse files and other volumes")
+                report(edited == nil ? BackupPhase.headsUp.label : RunnerEvent.phase(.headsUp).line)
                 for item in HeadsUp.scan(plan, budget: 20).items { report(HeadsUp.encode(item)) }
             }
         } catch {
             problem = error.localizedDescription
         }
-        if let note = await use?.release(planID: planID) { report("Note: \(note)") }
-        report(problem.map { "Couldn’t start · \($0)" } ?? "Ready")
+        if edited != nil { report(problem.map { RunnerEvent.failure($0, accessIssue).line } ?? RunnerEvent.ready.line) }
+        else { report(problem.map { "Couldn’t start · \($0)" } ?? "Ready") }
         return problem == nil ? 0 : 1
     }
 
-    /// `macrest-run cleanup <repository> [--now]` (the repository's cleanup agent, hourly): retries forget/prune for
-    /// plans whose cleanup failed after a backup. Nothing pending, or not due yet: exits at once, reading no secrets
-    /// and starting no restic. Returns an exit code.
     public static func cleanup(repositoryRef: String, now force: Bool = false, report: (String) -> Void) async -> Int32 {
-        let config = ConfigStore.load()
-        guard let repo = config.repository(repositoryRef) else { report("No repository \(repositoryRef)"); return 2 }
-        let pending = CleanupState.pending(History.cleanupEvents(repoKey: repo.key))
-            .filter { p in config.plans.contains { $0.id == p.planID && $0.repositoryID == repo.ref } }
-        let due = pending.filter { force || CleanupState.nextAttempt($0) <= Date() }
-        guard !due.isEmpty else { report(pending.isEmpty ? "Nothing to clean up" : "Cleanup not due yet"); return 0 }
-        guard let lock = RunLock.tryAcquire(AppPaths.runDir.appendingPathComponent("cleanup-\(repo.key).lock")) else {
-            report("Cleanup already running"); return 0
-        }
-        defer { withExtendedLifetime(lock) {} }
-        let host = HostIdentity.current()
-        var failures = 0
-        do {
-            let writeLock = try await RepoWriteLock.acquire(repo, planID: "cleanup") { report("Waiting for \($0) to finish with \(repo.displayName)") }
-            let use = try await RepoUse.acquire(repo, planID: nil)
-            guard let bin = Restic.locate(override: config.resticPath) else { throw PreflightError("restic not found") }
-            let restic = try await resolved(bin, repo)
-            try? await restic.unlockStale(repo: repo)
-            for p in due {
-                guard let plan = config.plans.first(where: { $0.id == p.planID }), !plan.retention.isEmpty else {
-                    History.cleanup(CleanupEvent(planID: p.planID, repoKey: repo.key, at: Date(), kind: .done)); continue
-                }
-                do {
-                    try await restic.forget(plan: plan, hosts: host.all, repo: repo)
-                    History.cleanup(CleanupEvent(planID: plan.id, repoKey: repo.key, at: Date(), kind: .done))
-                    report("\(plan.id): cleaned up")
-                } catch {
-                    failures += 1
-                    let reason = error.localizedDescription.split(separator: "\n").first.map(String.init) ?? ""
-                    History.cleanup(CleanupEvent(planID: plan.id, repoKey: repo.key, at: Date(), kind: .failed, reason: reason))
-                    report("\(plan.id): cleanup failed: \(reason)")
-                    if p.failedAttempts + 1 == CleanupState.escalateAttempts {
-                        Notifier.post("Retention isn’t running: \(plan.id)",
-                                      "Cleanup of \(repo.displayName) has failed \(CleanupState.escalateAttempts) times since \(p.since.formatted(date: .abbreviated, time: .shortened)); the repository keeps growing. \(reason)")
-                    }
-                }
-            }
-            _ = await use.release(planID: nil)
-            withExtendedLifetime(writeLock) {}
-        } catch {
-            for p in due {
-                History.cleanup(CleanupEvent(planID: p.planID, repoKey: repo.key, at: Date(), kind: .failed, reason: error.localizedDescription))
-            }
-            report("Cleanup couldn’t start: \(error.localizedDescription)")
-            return 1
-        }
-        return failures == 0 ? 0 : 1
+        await Cleanup.run(repositoryRef: repositoryRef, force: force, report: report)
     }
 }

@@ -37,7 +37,28 @@ public enum History {
             self.at = at; self.planID = planID; self.repoKey = repoKey; self.type = type; self.payload = payload
         }
         /// Event types the app may hand to macrest-run to record.
-        public static let appTypes: Set<String> = ["attempt_started", "attempt_finished", "observation", "scheduler", "prompt_answer"]
+        public static let appTypes: Set<String> = ["attempt_started", "attempt_finished", "observation", "scheduler", "prompt_answer", "renamed", "retention_decision"]
+        /// Attempts the app runs itself. Backups and forgets are macrest-run's alone, so nobody can record one as done.
+        static let appAttemptKinds: Set<String> = ["restore", "check", "initialize"]
+
+        /// What `macrest-run record` keeps of what it was handed. Anything on this machine can call it, so it is checked
+        /// like input: known types only, attempts only of the kinds the app runs, and a retention answer only for the
+        /// preview that is waiting on that plan now (no answering a stale or made-up preview).
+        public static func fromApp(_ events: [Event], held: [String: RetentionPreview] = RetentionGuard.held()) -> [Event] {
+            events.filter { e in
+                guard appTypes.contains(e.type) else { return false }
+                let d = History.dict(e.payload)
+                switch e.type {
+                case "attempt_started", "attempt_finished":
+                    return appAttemptKinds.contains(d["kind"] as? String ?? "backup")
+                case "retention_decision":
+                    guard let plan = e.planID, let waiting = held[plan] else { return false }
+                    return (d["preview"] as? NSNumber)?.int64Value == waiting.id
+                default:
+                    return true
+                }
+            }
+        }
     }
 
     private static let schema = """
@@ -87,7 +108,7 @@ public enum History {
         return db
     }
     /// For reading: read-only in the app, read-write (creating the schema) in macrest-run.
-    private static func openForRead() -> OpaquePointer? { open(write: !readOnly) }
+    private static func openForRead() -> OpaquePointer? { open(write: false) ?? (readOnly ? nil : open(write: true)) }
 
     private static func bind(_ st: OpaquePointer?, _ i: Int32, _ s: String?) {
         if let s = s { sqlite3_bind_text(st, i, s, -1, transient) } else { sqlite3_bind_null(st, i) }
@@ -95,39 +116,106 @@ public enum History {
     private static func text(_ st: OpaquePointer?, _ i: Int32) -> String? {
         sqlite3_column_text(st, i).map { String(cString: $0) }
     }
-    private static func json(_ d: [String: Any]) -> String {
+    static func json(_ d: [String: Any]) -> String {
         (try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys, .withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
     }
-    private static func dict(_ s: String) -> [String: Any] {
+    static func dict(_ s: String) -> [String: Any] {
         (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any] ?? [:]
     }
 
     /// Creates the database and schema if needed (macrest-run only).
     public static func ensureExists() { if !readOnly { sqlite3_close(open(write: true)) } }
 
+    // MARK: identity (DECISIONS 37)
+
+    /// Rows are never rewritten, so what an earlier build filed under a plan's name (or a repository's location) is
+    /// read as the id that replaced it, from the `identity` events.
+    private struct Aliases {
+        private var ids: [IdentityAlias.Kind: [String: String]] = [:]
+        init(_ db: OpaquePointer?) {
+            for a in History.aliases(db) where ids[a.kind]?[a.was] == nil { ids[a.kind, default: [:]][a.was] = a.id }
+        }
+        func current(_ k: IdentityAlias.Kind, _ key: String) -> String { ids[k]?[key] ?? key }
+        /// The id and everything it was filed under.
+        func keys(_ k: IdentityAlias.Kind, _ key: String) -> [String] {
+            let id = current(k, key)
+            return [id] + (ids[k] ?? [:]).filter { $0.value == id }.map(\.key).sorted()
+        }
+        func read(_ e: Event) -> Event {
+            guard e.type != "identity" else { return e }
+            return Event(at: e.at, planID: e.planID.map { current(.plan, $0) }, repoKey: current(.repository, e.repoKey),
+                         type: e.type, payload: e.payload)
+        }
+    }
+    private static func aliases(_ db: OpaquePointer?) -> [IdentityAlias] {
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT payload FROM events WHERE type = 'identity' ORDER BY id", -1, &st, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(st) }
+        var out: [IdentityAlias] = []
+        while sqlite3_step(st) == SQLITE_ROW {
+            let d = dict(text(st, 0) ?? "{}")
+            if let k = (d["kind"] as? String).flatMap(IdentityAlias.Kind.init(rawValue:)), let was = d["was"] as? String, let id = d["id"] as? String {
+                out.append(IdentityAlias(kind: k, was: was, id: id))
+            }
+        }
+        return out
+    }
+    public static func identityAliases() -> [IdentityAlias] {
+        guard let db = openForRead() else { return [] }
+        defer { sqlite3_close(db) }
+        return aliases(db)
+    }
+    static func append(aliases: [IdentityAlias]) {
+        append(events: aliases.map { a in
+            Event(at: Date(), planID: nil, repoKey: "", type: "identity", payload: json(["kind": a.kind.rawValue, "was": a.was, "id": a.id]))
+        })
+    }
+    /// A name changed: for reading history, nothing depends on it.
+    public static func recordRename(_ kind: IdentityAlias.Kind, id: String, from: String, to: String) {
+        append(events: [Event(at: Date(), planID: kind == .plan ? id : nil, repoKey: kind == .repository ? id : "", type: "renamed",
+                              payload: json(["kind": kind.rawValue, "from": from, "to": to]))])
+    }
+
+    private static func marks(_ v: [String], from: Int) -> String { v.indices.map { "?\($0 + from)" }.joined(separator: ", ") }
+    private static func bind(_ st: OpaquePointer?, _ v: [String], from: Int) {
+        for (i, s) in v.enumerated() { bind(st, Int32(i + from), s) }
+    }
+
     // MARK: writing (append only)
 
     /// Appends events. In the app (read-only) they are handed to the forwarder instead.
-    public static func append(events: [Event]) {
-        guard !events.isEmpty else { return }
-        if readOnly { forwarder?(events); return }
-        guard let db = open(write: true) else { return }
+    @discardableResult
+    public static func append(events: [Event]) -> Bool {
+        guard !events.isEmpty else { return true }
+        if readOnly { forwarder?(events); return false }
+        guard let db = open(write: true) else { available = false; return false }
         defer { sqlite3_close(db) }
-        insert(db, events)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK,
+              insert(db, events), sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            available = false
+            return false
+        }
+        notifyReaders()
+        return true
+    }
+
+    static func notifyReaders() {
         DistributedNotificationCenter.default().postNotificationName(.init(notification), object: nil, userInfo: nil, deliverImmediately: true)
     }
 
-    private static func insert(_ db: OpaquePointer?, _ events: [Event]) {
+    private static func insert(_ db: OpaquePointer?, _ events: [Event]) -> Bool {
         var st: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "INSERT INTO events (at, plan_id, repo_key, type, payload) VALUES (?1, ?2, ?3, ?4, ?5)", -1, &st, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, "INSERT INTO events (at, plan_id, repo_key, type, payload) VALUES (?1, ?2, ?3, ?4, ?5)", -1, &st, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(st) }
         let scrubber = Scrubber.current
         for e in events {
             sqlite3_reset(st)
             sqlite3_bind_double(st, 1, e.at.timeIntervalSince1970)
             bind(st, 2, e.planID); bind(st, 3, e.repoKey); bind(st, 4, e.type); bind(st, 5, scrubber.scrubJSON(e.payload))
-            sqlite3_step(st)
+            guard sqlite3_step(st) == SQLITE_DONE else { return false }
         }
+        return true
     }
 
     /// Inserts an intent; nil when it already existed (one per plan and slot) or couldn't be written.
@@ -140,6 +228,7 @@ public enum History {
         sqlite3_bind_double(st, 1, at.timeIntervalSince1970)
         bind(st, 2, planID); bind(st, 3, repoKey); bind(st, 4, type); bind(st, 5, json(payload))
         guard sqlite3_step(st) == SQLITE_DONE, sqlite3_changes(db) == 1 else { return nil }
+        notifyReaders()
         return sqlite3_last_insert_rowid(db)
     }
 
@@ -152,8 +241,31 @@ public enum History {
 
     /// Claims a scheduled slot. Only one caller ever gets the id for a plan and slot, so overlapping ticks can't
     /// start the same backup twice.
-    public static func claimSlot(planID: String, repoKey: String, slot: Date, now: Date = Date()) -> Int64? {
-        insertIntent(planID: planID, repoKey: repoKey, type: "scheduled", payload: ["slot": slot.timeIntervalSince1970], at: now)
+    public static func claimSlot(planID: String, repoKey: String, slot: Date, due: Date? = nil, now: Date = Date()) -> Int64? {
+        insertIntent(planID: planID, repoKey: repoKey, type: "scheduled",
+                     payload: ["slot": slot.timeIntervalSince1970, "due": (due ?? slot).timeIntervalSince1970], at: now)
+    }
+
+    /// Serialize overlapping ticks and throttle a missing worker or a quiet halt probe.
+    static func claimRetry(_ plan: Plan, intent: Int64, now: Date) -> Bool {
+        guard !readOnly, let db = open(write: true) else { return false }
+        defer { sqlite3_close(db) }
+        let sql = """
+        INSERT INTO events (at, plan_id, repo_key, type, payload)
+        SELECT ?1, ?2, ?3, 'retry_requested', json_object('intent', ?4)
+        WHERE NOT EXISTS (SELECT 1 FROM events WHERE type = 'retry_requested' AND plan_id = ?2
+                          AND at > ?5 AND json_extract(payload, '$.intent') = ?4)
+        """
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(st) }
+        sqlite3_bind_double(st, 1, now.timeIntervalSince1970)
+        bind(st, 2, plan.id); bind(st, 3, plan.repo.ident)
+        sqlite3_bind_int64(st, 4, intent)
+        sqlite3_bind_double(st, 5, now.timeIntervalSince1970 - Scheduler.retryInterval)
+        guard sqlite3_step(st) == SQLITE_DONE, sqlite3_changes(db) == 1 else { return false }
+        notifyReaders()
+        return true
     }
 
     /// Slots that came and went without a run (the Mac was asleep or off): one intent for the lot, keyed by the latest.
@@ -169,56 +281,108 @@ public enum History {
         guard let db = openForRead() else { return nil }
         defer { sqlite3_close(db) }
         var st: OpaquePointer?
-        let sql = "SELECT MAX(json_extract(payload, '$.slot')) FROM intents WHERE plan_id = ?1 AND type IN ('scheduled', 'skipped')"
+        let ids = Aliases(db).keys(.plan, planID)
+        let sql = "SELECT MAX(json_extract(payload, '$.slot')) FROM intents WHERE plan_id IN (\(marks(ids, from: 1))) AND type IN ('scheduled', 'skipped')"
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(st) }
-        bind(st, 1, planID)
+        bind(st, ids, from: 1)
         guard sqlite3_step(st) == SQLITE_ROW, sqlite3_column_type(st, 0) != SQLITE_NULL else { return nil }
         return Date(timeIntervalSince1970: sqlite3_column_double(st, 0))
     }
 
-    public struct Intent: Equatable { public let id: Int64; public let at: Date; public let planID: String; public let type: String; public let payload: String }
+    public struct Intent: Equatable {
+        public let id: Int64
+        public let at: Date
+        public let planID: String
+        public let repoKey: String
+        public let type: String
+        public let payload: String
+        public var due: Date? { (History.dict(payload)["due"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? slot }
+        public var slot: Date? { (History.dict(payload)["slot"] as? Double).map(Date.init(timeIntervalSince1970:)) }
+    }
     public static func intents(planID: String? = nil) -> [Intent] {
         guard let db = openForRead() else { return [] }
         defer { sqlite3_close(db) }
         var st: OpaquePointer?
-        let sql = "SELECT id, at, plan_id, type, payload FROM intents" + (planID == nil ? "" : " WHERE plan_id = ?1") + " ORDER BY id"
+        let aliases = Aliases(db), ids = planID.map { aliases.keys(.plan, $0) } ?? []
+        let sql = "SELECT id, at, plan_id, type, payload, repo_key FROM intents" + (planID == nil ? "" : " WHERE plan_id IN (\(marks(ids, from: 1)))") + " ORDER BY id"
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(st) }
-        if let p = planID { bind(st, 1, p) }
+        bind(st, ids, from: 1)
         var out: [Intent] = []
         while sqlite3_step(st) == SQLITE_ROW {
             out.append(Intent(id: sqlite3_column_int64(st, 0), at: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)),
-                              planID: text(st, 2) ?? "", type: text(st, 3) ?? "", payload: text(st, 4) ?? "{}"))
+                              planID: aliases.current(.plan, text(st, 2) ?? ""), repoKey: aliases.current(.repository, text(st, 5) ?? ""),
+                              type: text(st, 3) ?? "", payload: text(st, 4) ?? "{}"))
         }
         return out
     }
 
     /// Records an operation: a start event while it runs, a finish event (with its log) when it ends. Nothing is
     /// ever overwritten; the run as shown is computed from the two.
-    public static func append(_ r: OperationRecord, log: String? = nil, intent: Int64? = nil) {
+    @discardableResult
+    public static func append(_ r: OperationRecord, log: String? = nil, intent: Int64? = nil) -> Bool {
         if r.status == .running {
             var p: [String: Any] = ["id": r.id.uuidString, "kind": r.kind.rawValue, "title": r.title,
                                     "start": r.start.timeIntervalSince1970]
-            if let i = intent { p["intent"] = i }
+            if let i = intent ?? r.intentID { p["intent"] = i }
             if let r = r.restic { p["restic"] = r }
             if let pid = r.pid { p["pid"] = Int(pid) }
             p["app_version"] = BuildInfo.version; p["commit"] = BuildInfo.commit
-            append(events: [Event(at: r.start, planID: r.planID, repoKey: r.repoID, type: "attempt_started", payload: json(p))])
+            return append(events: [Event(at: r.start, planID: r.planID, repoKey: r.repoID, type: "attempt_started", payload: json(p))])
         } else {
             var p: [String: Any] = ["id": r.id.uuidString, "kind": r.kind.rawValue, "title": r.title,
                                     "start": r.start.timeIntervalSince1970, "status": r.status.rawValue, "message": r.message]
+            if let summary = r.summary { p["summary"] = summary }
+            if let partial = r.partial { p["partial"] = partial }
+            if let warnings = r.warnings { p["warnings"] = warnings }
+            if let codes = r.warningCodes { p["warningCodes"] = codes }
+            if let phase = r.interruptedPhase { p["interruptedPhase"] = phase }
+            if let cleanup = r.cleanupWarning { p["cleanupWarning"] = cleanup }
+            if let issue = r.accessIssue { p["access"] = issue.rawValue }
+            if let i = r.intentID { p["intent"] = i }
             if let e = r.end { p["end"] = e.timeIntervalSince1970 }
             if let l = log { p["log"] = l }
             p["app_version"] = BuildInfo.version; p["commit"] = BuildInfo.commit
-            append(events: [Event(at: r.end ?? Date(), planID: r.planID, repoKey: r.repoID, type: "attempt_finished", payload: json(p))])
+            return append(events: [Event(at: r.end ?? Date(), planID: r.planID, repoKey: r.repoID, type: "attempt_finished", payload: json(p))])
         }
     }
 
+    static func saved(_ r: OperationRecord, snapshot: String, partial: Bool) -> Bool {
+        let now = Date()
+        var batch = [Event(at: now, planID: r.planID, repoKey: r.repoID, type: "snapshot_saved",
+                           payload: json(["id": r.id.uuidString, "snapshot": snapshot, "summary": r.summary ?? "", "partial": partial]))]
+        if partial {
+            batch.append(Event(at: now, planID: r.planID, repoKey: r.repoID, type: "cleanup", payload: json(["kind": "incomplete"])))
+        }
+        return append(events: batch)
+    }
+
     public static func observe(_ o: SnapshotObservation) {
+        append(events: [observationEvent(o)])
+    }
+
+    private static func observationEvent(_ o: SnapshotObservation) -> Event {
         var p: [String: Any] = ["count": o.count]
         if let n = o.newest { p["newest"] = n.timeIntervalSince1970 }
-        append(events: [Event(at: o.at, planID: o.planID, repoKey: o.repoKey, type: "observation", payload: json(p))])
+        return Event(at: o.at, planID: o.planID, repoKey: o.repoKey, type: "observation", payload: json(p))
+    }
+
+    /// One listing produces a single batch, with a common check time for all shared plans.
+    public static func observeListing(_ snapshots: [Snapshot], repo: Repo, plans: [Plan], hosts: [String], at: Date = Date()) {
+        var facts = plans.filter { $0.repo.ident == repo.ident }.map {
+            FreshnessCheck.observation($0, snapshots: snapshots, hosts: hosts, at: at)
+        }
+        facts.append(SnapshotObservation(planID: Status.repoObservationKey(repo), repoKey: repo.ident,
+                                         at: at, count: snapshots.count, newest: snapshots.map(\.time).max()))
+        append(events: facts.map(observationEvent))
+    }
+
+    /// A failed listing is not an observation of zero snapshots. Do not persist command output.
+    public static func listingFailed(_ repo: Repo, plans: [Plan], at: Date = Date()) {
+        let keys = plans.filter { $0.repo.ident == repo.ident }.map(\.id) + [Status.repoObservationKey(repo)]
+        append(events: keys.map { Event(at: at, planID: $0, repoKey: repo.ident, type: "observation",
+                                        payload: json(["unavailable": true])) })
     }
 
     public static func recordStats(_ r: RunStats) {
@@ -226,10 +390,6 @@ public enum History {
             ["total_files": r.totalFiles, "total_bytes": r.totalBytes, "data_added": r.dataAdded, "duration": r.duration]))])
     }
 
-    public static func recordMark(planID: String, _ m: Churn.Mark) {
-        guard let data = try? JSONEncoder().encode(m) else { return }
-        append(events: [Event(at: m.at, planID: planID, repoKey: "", type: "churn_mark", payload: String(decoding: data, as: UTF8.self))])
-    }
 
     /// Part of a running attempt's log, appended as it happens.
     public static func logChunk(attempt: UUID, planID: String, seq: Int, phase: String?, text: String) {
@@ -245,25 +405,31 @@ public enum History {
     // MARK: reading (everything computed from the rows)
 
     public static func events(type: String, planID: String? = nil, repoKey: String? = nil, withoutLog: Bool = false,
-                              withoutText: Bool = false) -> [Event] {
+                              withoutText: Bool = false, attempt: UUID? = nil) -> [Event] {
         guard let db = openForRead() else { available = false; return [] }
         defer { sqlite3_close(db) }
         let col = withoutLog ? "json_remove(payload, '$.log')" : withoutText ? "json_remove(payload, '$.text')" : "payload"
         var sql = "SELECT id, at, plan_id, repo_key, type, \(col) FROM events WHERE type = ?1"
-        if planID != nil { sql += " AND plan_id = ?2" }
-        if repoKey != nil { sql += planID == nil ? " AND repo_key = ?2" : " AND repo_key = ?3" }
+        let aliases = Aliases(db)
+        let plans = planID.map { aliases.keys(.plan, $0) } ?? [], repos = repoKey.map { aliases.keys(.repository, $0) } ?? []
+        if attempt != nil {
+            sql += type == "log_chunk" ? " AND json_extract(payload,'$.attempt') = ?2" : " AND json_extract(payload,'$.id') = ?2"
+        }
+        if planID != nil { sql += " AND plan_id IN (\(marks(plans, from: 2)))" }
+        if repoKey != nil { sql += " AND repo_key IN (\(marks(repos, from: 2 + plans.count)))" }
         sql += " ORDER BY id"
         var st: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { available = false; return [] }
         available = true
         defer { sqlite3_finalize(st) }
         bind(st, 1, type)
-        if let p = planID { bind(st, 2, p) }
-        if let r = repoKey { bind(st, planID == nil ? 2 : 3, r) }
+        if let attempt { bind(st, 2, attempt.uuidString) }
+        bind(st, plans, from: 2)
+        bind(st, repos, from: 2 + plans.count)
         var out: [Event] = []
         while sqlite3_step(st) == SQLITE_ROW {
-            var e = Event(at: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)), planID: text(st, 2),
-                          repoKey: text(st, 3) ?? "", type: text(st, 4) ?? "", payload: text(st, 5) ?? "{}")
+            var e = aliases.read(Event(at: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)), planID: text(st, 2),
+                                       repoKey: text(st, 3) ?? "", type: text(st, 4) ?? "", payload: text(st, 5) ?? "{}"))
             e.id = sqlite3_column_int64(st, 0)
             out.append(e)
         }
@@ -271,25 +437,29 @@ public enum History {
     }
 
     /// Every event after `id`, optionally from one time on, one plan or one type, oldest first (`macrest-run events`).
-    public static func events(after id: Int64, since: Date? = nil, planID: String? = nil, type: String? = nil, limit: Int = 10_000) -> [Event] {
+    public static func events(after id: Int64, since: Date? = nil, planID: String? = nil, type: String? = nil, limit: Int = 10_000, projection: Bool = false) -> [Event] {
         guard let db = openForRead() else { available = false; return [] }
         defer { sqlite3_close(db) }
-        var sql = "SELECT id, at, plan_id, repo_key, type, payload FROM events WHERE id > ?1 AND at >= ?2"
-        if planID != nil { sql += " AND plan_id = ?3" }
-        if type != nil { sql += " AND type = ?4" }
-        sql += " ORDER BY id LIMIT ?5"
+        let payload = projection ? "json_remove(payload,'$.log','$.text')" : "payload"
+        var sql = "SELECT id, at, plan_id, repo_key, type, \(payload) FROM events WHERE id > ?1 AND at >= ?2"
+        if projection { sql += " AND type IN ('identity','attempt_started','attempt_finished','snapshot_saved','log_chunk','observation','retry_requested','cleanup','retention_preview','retention_decision','retention_applied','privacy','prompt_asked','prompt_answer','availability','scheduler')" }
+        let aliases = Aliases(db), plans = planID.map { aliases.keys(.plan, $0) } ?? []
+        if type != nil { sql += " AND type = ?3" }
+        if planID != nil { sql += " AND plan_id IN (\(marks(plans, from: 5)))" }
+        sql += " ORDER BY id LIMIT ?4"
         var st: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { available = false; return [] }
         defer { sqlite3_finalize(st) }
         sqlite3_bind_int64(st, 1, id)
-        sqlite3_bind_double(st, 2, since?.timeIntervalSince1970 ?? 0)
-        if let p = planID { bind(st, 3, p) }
-        if let t = type { bind(st, 4, t) }
-        sqlite3_bind_int64(st, 5, Int64(limit))
+        available = true
+        sqlite3_bind_double(st, 2, since?.timeIntervalSince1970 ?? Date.distantPast.timeIntervalSince1970)
+        if let t = type { bind(st, 3, t) }
+        sqlite3_bind_int64(st, 4, Int64(limit))
+        bind(st, plans, from: 5)
         var out: [Event] = []
         while sqlite3_step(st) == SQLITE_ROW {
-            var e = Event(at: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)), planID: text(st, 2),
-                          repoKey: text(st, 3) ?? "", type: text(st, 4) ?? "", payload: text(st, 5) ?? "{}")
+            var e = aliases.read(Event(at: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)), planID: text(st, 2),
+                                       repoKey: text(st, 3) ?? "", type: text(st, 4) ?? "", payload: text(st, 5) ?? "{}"))
             e.id = sqlite3_column_int64(st, 0)
             out.append(e)
         }
@@ -305,40 +475,157 @@ public enum History {
     }
 
     /// Slots whose pre-start question was asked.
+    public static var privacyGrants: Privacy.Grants { projection().grants }
+
     public static func promptsAsked(planID: String) -> Set<Date> {
-        Set(events(type: "prompt_asked", planID: planID).compactMap { (dict($0.payload)["slot"] as? Double).map(Date.init(timeIntervalSince1970:)) })
+        projection().asked[planID] ?? []
     }
-    /// The latest answer per slot.
     public static func promptAnswers(planID: String) -> [Date: PreStartPrompt.Answer] {
-        var out: [Date: PreStartPrompt.Answer] = [:]
-        for e in events(type: "prompt_answer", planID: planID) {
-            let d = dict(e.payload)
-            if let s = d["slot"] as? Double, let a = (d["answer"] as? String).flatMap(PreStartPrompt.Answer.init(rawValue:)) {
-                out[Date(timeIntervalSince1970: s)] = a
-            }
-        }
-        return out
+        projection().answers[planID] ?? [:]
     }
 
     public static func intentCount(planID: String) -> Int {
         guard let db = openForRead() else { return 0 }
         defer { sqlite3_close(db) }
         var st: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM intents WHERE plan_id = ?1", -1, &st, nil) == SQLITE_OK else { return 0 }
+        let ids = Aliases(db).keys(.plan, planID)
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM intents WHERE plan_id IN (\(marks(ids, from: 1)))", -1, &st, nil) == SQLITE_OK else { return 0 }
         defer { sqlite3_finalize(st) }
-        bind(st, 1, planID)
+        bind(st, ids, from: 1)
         return sqlite3_step(st) == SQLITE_ROW ? Int(sqlite3_column_int64(st, 0)) : 0
     }
 
     /// Runs, newest first, computed from start and finish events. A run with no finish whose process is gone is
     /// reported as interrupted.
     public static func load(limit: Int = 500) -> [OperationRecord] {
-        runs(starts: events(type: "attempt_started"), finishes: events(type: "attempt_finished", withoutLog: true),
-             chunks: events(type: "log_chunk", withoutText: true), limit: limit)
+        projection().runs(limit: limit)
+    }
+
+    /// Only active starts need liveness checks. Never cache log bodies or an inferred interruption.
+    struct Projection {
+        var path = AppPaths.history.path
+        var file: UInt64 = 0
+        var cursor: Int64 = 0
+        var aliasVersion: Int64 = 0
+        var completed = [UUID: OperationRecord]()
+        var starts = [String: Event]()
+        var saved = [String: Event]()
+        var chunks = [String: Event]()
+        var observations = [String: SnapshotObservation]()
+        var reservations = [Int64: Date]()
+        var grants = Privacy.Grants()
+        var scheduler: Event?
+        var availability = [String: [String: Event]]()
+        var asked = [String: Set<Date>]()
+        var answers = [String: [Date: PreStartPrompt.Answer]]()
+        var previews = [String: [String: Event]]()
+        var applied = [String: [String: Int64]]()
+        var decisions = [String: Event]()
+        func cleanup(for plan: Plan) -> [CleanupEvent] { openCleanup[plan.id]?[plan.repo.ident] ?? [] }
+        var holds = [String: RetentionPreview]()
+        fileprivate var openCleanup = [String: [String: [CleanupEvent]]]()
+
+        func pending(in config: Config) -> [CleanupState.Pending] {
+            CleanupState.pending(config.plans.flatMap { openCleanup[$0.id]?[$0.repo.ident] ?? [] })
+        }
+
+        mutating func apply(_ events: [Event]) {
+            for event in events {
+                cursor = event.id
+                let fields = dict(event.payload)
+                switch event.type {
+                case "scheduler": scheduler = event
+                case "privacy": grants.apply(fields)
+                case "availability":
+                    if let id = event.planID { availability[id, default: [:]][event.repoKey] = event }
+                case "prompt_asked", "prompt_answer":
+                    guard let id = event.planID, let seconds = fields["slot"] as? Double else { continue }
+                    let slot = Date(timeIntervalSince1970: seconds)
+                    if event.type == "prompt_asked" { asked[id, default: []].insert(slot) }
+                    else if let value = fields["answer"] as? String, let answer = PreStartPrompt.Answer(rawValue: value) {
+                        answers[id, default: [:]][slot] = answer
+                    }
+                case "cleanup":
+                    guard let id = event.planID, let kind = (fields["kind"] as? String).flatMap(CleanupEvent.Kind.init(rawValue:)) else { continue }
+                    if kind == .done || kind == .incomplete { openCleanup[id]?[event.repoKey] = nil }
+                    if kind != .done {
+                        openCleanup[id, default: [:]][event.repoKey, default: []].append(
+                            CleanupEvent(planID: id, repoKey: event.repoKey, at: event.at, kind: kind, reason: fields["reason"] as? String ?? ""))
+                    }
+                case "retention_preview":
+                    guard let id = event.planID else { continue }
+                    previews[id, default: [:]][event.repoKey] = event
+                    holds[id] = History.preview(event)
+                case "retention_decision":
+                    guard let id = event.planID else { continue }
+                    decisions[id] = event
+                    if let preview = fields["preview"] as? NSNumber, holds[id]?.id == preview.int64Value { holds[id] = nil }
+                case "retention_applied":
+                    guard let id = event.planID else { continue }
+                    applied[id, default: [:]][event.repoKey] = event.id
+                    previews[id]?[event.repoKey] = nil
+                    if holds[id]?.repoKey == event.repoKey { holds[id] = nil }
+                case "retry_requested":
+                    if let id = fields["intent"] as? NSNumber { reservations[id.int64Value] = event.at }
+                case "observation": History.observe(event, fields, in: &observations)
+                case "snapshot_saved":
+                    if let id = fields["id"] as? String, starts[id] != nil { saved[id] = event }
+                case "log_chunk":
+                    if let key = fields["attempt"] as? String, starts[key] != nil { chunks[key] = event }
+                case "attempt_started":
+                    if let key = fields["id"] as? String { starts[key] = event }
+                case "attempt_finished":
+                    guard let key = fields["id"] as? String else { continue }
+                    let start = starts.removeValue(forKey: key)
+                    chunks[key] = nil
+                    let commit = saved.removeValue(forKey: key)
+                    if var record = History.runs(starts: start.map { [$0] } ?? [], finishes: [event]).first {
+                        if let commit { record.partial = dict(commit.payload)["partial"] as? Bool }
+                        completed[record.id] = record
+                    }
+                default: break
+                }
+            }
+        }
+
+        func openAttempts() -> [OperationRecord] {
+            History.runs(starts: Array(starts.values), finishes: [], chunks: Array(chunks.values), saved: saved, limit: .max)
+        }
+
+        func runs(limit: Int) -> [OperationRecord] {
+            let live = openAttempts()
+            return Array((Array(completed.values) + live).sorted { $0.start > $1.start }.prefix(limit))
+        }
+    }
+
+    private static let cache = Locked(Projection())
+    static func projection() -> Projection {
+        cache.with { state in
+            var info = stat()
+            guard stat(AppPaths.history.path, &info) == 0 else {
+                available = false
+                return Projection()
+            }
+            let file = UInt64(info.st_ino)
+            if state.file != file || state.path != AppPaths.history.path {
+                ensureExists()
+                state = Projection(file: file)
+            }
+            while true {
+                let page = events(after: state.cursor, projection: true)
+                if state.cursor > 0 && page.contains(where: { $0.type == "identity" && $0.id > state.aliasVersion }) {
+                    state = Projection(file: file, aliasVersion: page.last?.id ?? 0)
+                    continue
+                }
+                if !available { return Projection() }
+                state.apply(page)
+                if page.count < 10_000 { return state }
+            }
+        }
     }
 
     /// The pure fold behind `load` (also used to check that replaying gives the same state).
-    public static func runs(starts: [Event], finishes: [Event], chunks: [Event] = [], limit: Int = 500,
+    public static func runs(starts: [Event], finishes: [Event], chunks: [Event] = [], saved: [String: Event] = [:], limit: Int = 500,
                             alive: (OperationRecord) -> Bool = History.isAlive) -> [OperationRecord] {
         var byID: [String: OperationRecord] = [:]
         func record(_ e: Event, _ p: [String: Any]) -> OperationRecord? {
@@ -346,6 +633,7 @@ public enum History {
                   let kind = (p["kind"] as? String).flatMap(OperationRecord.Kind.init(rawValue:)) else { return nil }
             var r = byID[id] ?? OperationRecord(kind: kind, planID: e.planID, repoID: e.repoKey, title: p["title"] as? String ?? "")
             r.id = uuid
+            if let intent = p["intent"] as? NSNumber { r.intentID = intent.int64Value }
             if let s = p["start"] as? Double { r.start = Date(timeIntervalSince1970: s) }
             return r
         }
@@ -362,7 +650,21 @@ public enum History {
             guard var r = record(e, p), let id = p["id"] as? String,
                   let status = (p["status"] as? String).flatMap(OperationRecord.Status.init(rawValue:)) else { continue }
             r.status = status
+            r.summary = p["summary"] as? String
+            r.partial = p["partial"] as? Bool
+            r.warnings = p["warnings"] as? [String]
+            r.cleanupWarning = p["cleanupWarning"] as? Bool
+            r.accessIssue = (p["access"] as? String).flatMap(AccessIssue.init(rawValue:))
             r.message = p["message"] as? String ?? ""
+            if let codes = p["warningCodes"] as? [String], var warnings = r.warnings, codes.count == warnings.count {
+                r.warningCodes = codes
+                for index in codes.indices {
+                    if let notice = BackupNotice(rawValue: codes[index]) { warnings[index] = notice.text }
+                }
+                r.warnings = warnings
+                if let summary = r.summary { r.message = RunMessage.compose(summary, warnings: warnings) }
+            }
+            if status == .failed, let phase = p["interruptedPhase"] as? String { r.interrupted(phase: phase) }
             r.end = (p["end"] as? Double).map { Date(timeIntervalSince1970: $0) }
             byID[id] = r
         }
@@ -376,44 +678,70 @@ public enum History {
         }
         for i in out.indices where out[i].status == .running && !alive(out[i]) {
             let last = lastPhase[out[i].id.uuidString]
-            out[i].status = .failed
-            out[i].message = "Interrupted · runner exited without finishing"
-                + ((last?.phase.isEmpty ?? true) ? "" : " (last phase: \(last!.phase.lowercased()))")
+            if let commit = saved[out[i].id.uuidString] {
+                let fields = dict(commit.payload)
+                out[i].partial = fields["partial"] as? Bool
+                out[i].end = max(commit.at, last?.at ?? commit.at)
+                out[i].savedWithWarning(fields["summary"] as? String ?? CopyText.get("run.saved", "Snapshot saved"),
+                                        fields["partial"] as? Bool == true ? .partialInterrupted : .finishingInterrupted)
+                continue
+            }
+            out[i].interrupted(phase: last?.phase ?? "")
             out[i].end = last?.at ?? out[i].start
         }
         out.sort { $0.start > $1.start }
         return Array(out.prefix(limit))
     }
 
-    /// Whether a run's process (or anything holding its plan's run lock) is still there.
+    /// Only the agent seals interruptions. A worker may have committed between
+    /// the initial read and the exit check, so refresh after observing its death.
+    public static func reconcileWorkers() -> [OperationRecord] {
+        let attempts = projection().openAttempts()
+        let dead = Set(attempts.filter { $0.status != .running && $0.pid != nil }.map(\.id))
+        if !dead.isEmpty {
+            for record in projection().openAttempts() where dead.contains(record.id) && record.status != .running {
+                append(record)
+            }
+        }
+        return attempts.filter { $0.status == .running }
+    }
+
+    /// The plan lock can belong to a later attempt.
     public static func isAlive(_ r: OperationRecord) -> Bool {
-        if let pid = r.pid, pidAlive(pid) { return true }
-        if let plan = r.planID, r.kind == .backup { return RunLock.isHeld(AppPaths.lock(plan)) }
-        return r.pid == nil
+        guard let pid = r.pid else { return false }
+        return workerAlive(pid, since: r.start)
     }
 
     /// The stored log of one run: the finished log, or for a run that never finished, what it appended as it went.
     public static func log(for id: UUID) -> String? {
         if let l = finishedLog(id) { return l }
-        let parts = events(type: "log_chunk").map { dict($0.payload) }.filter { ($0["attempt"] as? String) == id.uuidString }
+        let parts = events(type: "log_chunk", attempt: id).map { dict($0.payload) }.filter { ($0["attempt"] as? String) == id.uuidString }
             .sorted { ($0["seq"] as? Int ?? 0) < ($1["seq"] as? Int ?? 0) }.compactMap { $0["text"] as? String }
         return parts.isEmpty ? nil : parts.joined() + "\n(the run ended without finishing)\n"
     }
     private static func finishedLog(_ id: UUID) -> String? {
-        events(type: "attempt_finished").reversed().lazy.map { dict($0.payload) }
+        events(type: "attempt_finished", attempt: id).reversed().lazy.map { dict($0.payload) }
             .first { ($0["id"] as? String) == id.uuidString && $0["log"] != nil }.flatMap { $0["log"] as? String }
     }
 
-    public static func latestObservations() -> [String: SnapshotObservation] {
-        var out: [String: SnapshotObservation] = [:]
-        for e in events(type: "observation") {
-            guard let plan = e.planID else { continue }
-            let p = dict(e.payload)
-            let o = SnapshotObservation(planID: plan, repoKey: e.repoKey, at: e.at, count: p["count"] as? Int ?? 0,
-                                        newest: (p["newest"] as? Double).map { Date(timeIntervalSince1970: $0) })
-            if (out[plan]?.at ?? .distantPast) <= o.at { out[plan] = o }
+    public static func latestObservations() -> [String: SnapshotObservation] { projection().observations }
+
+    private static func observe(_ e: Event, _ p: [String: Any], in out: inout [String: SnapshotObservation]) {
+        guard let plan = e.planID else { return }
+        let previous = out[plan].flatMap { $0.repoKey == e.repoKey ? $0 : nil }
+        if p["unavailable"] as? Bool == true {
+            guard e.at >= (previous?.failedAt ?? previous?.at ?? .distantPast) else { return }
+            var fact = previous ?? SnapshotObservation(planID: plan, repoKey: e.repoKey, at: .distantPast, count: 0, newest: nil)
+            fact.failedAt = e.at
+            out[plan] = fact
+            return
         }
-        return out
+        guard let count = p["count"] as? Int, count >= 0 else { return }
+        var o = SnapshotObservation(planID: plan, repoKey: e.repoKey, at: e.at, count: count,
+                                    newest: (p["newest"] as? Double).map { Date(timeIntervalSince1970: $0) })
+        if let failed = previous?.failedAt, failed > o.at { o.failedAt = failed }
+        o.coveredThrough = [previous?.coveredThrough, o.coveredThrough].compactMap { $0 }.max()
+        if (out[plan]?.at ?? .distantPast) <= o.at { out[plan] = o }
     }
 
     public static func recentStats(planID: String, limit: Int = 10) -> [RunStats] {
@@ -425,9 +753,6 @@ public enum History {
         }
     }
 
-    public static func latestMark(planID: String) -> Churn.Mark? {
-        events(type: "churn_mark", planID: planID).last.flatMap { try? JSONDecoder().decode(Churn.Mark.self, from: Data($0.payload.utf8)) }
-    }
 
     public static func cleanupEvents(repoKey: String? = nil) -> [CleanupEvent] {
         events(type: "cleanup", repoKey: repoKey).compactMap { e in
@@ -473,7 +798,7 @@ public enum History {
     static func convertLegacy(_ db: OpaquePointer?) {
         let legacy = ["runs", "observations", "run_stats", "churn_marks", "cleanup_events"].filter { tableExists(db, $0) }
         guard !legacy.isEmpty else { return }
-        sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return }
         var evs: [Event] = []
         func num(_ v: Any?) -> Double? { (v as? Double) ?? (v as? Int).map(Double.init) }
         if legacy.contains("runs") {
@@ -521,7 +846,10 @@ public enum History {
                                  payload: json(["kind": r["kind"] ?? "", "reason": r["reason"] ?? ""])))
             }
         }
-        insert(db, evs)
+        guard insert(db, evs) else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            return
+        }
         // An older build may have recreated a table after an earlier conversion: keep every generation.
         for t in legacy {
             var name = "\(t)_legacy", n = 2

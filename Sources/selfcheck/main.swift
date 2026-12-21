@@ -40,7 +40,7 @@ check(!Schedule(kind: .interval, intervalHours: 5).isValid, "intervals must divi
 check(interval.next(after: date(2026, 12, 18, 16, 0), calendar: cal) == date(2026, 12, 18, 21, 30), "interval next slot is wall-clock")
 check(!Schedule(kind: .daily, weekdays: []).isValid, "empty weekdays invalid")
 check(daily.calendarIntervals.count == 1, "every-day schedule emits a single entry")
-check((try? JSONDecoder().decode(Schedule.self, from: Data(#"{"kind":"weekly","hour":9,"minute":0,"weekdays":[1],"day":1,"intervalHours":4}"#.utf8)))?.kind == .daily, "legacy weekly decodes as daily")
+check((try? JSONDecoder().decode(Schedule.self, from: Data(#"{"kind":"weekly","hour":9,"minute":0,"weekdays":[1],"day":1,"intervalHours":4}"#.utf8)))?.kind == .weekly, "weekly retains weekday selection")
 check((0..<200).allSatisfy { _ in let m = Schedule.jitteredMinute(); return m <= 8 || m >= 52 }, "hourly jitter stays within ±8 minutes of the hour")
 check(Schedule(kind: .daily, weekdays: [1, 3, 5]).expectedWindowHours == 74, "overdue window covers the longest gap between chosen days")
 check(!Schedule(kind: .monthly, day: 31).isValid, "day 31 invalid")
@@ -88,12 +88,10 @@ check(Scheduler.legacyLabels(["io.github.zblach.macrest.plan.docs.plist", "io.gi
                               "io.github.zblach.macrest.tick.plist", "local.zblach.backup-b2.plist", "com.other.plan.x.plist",
                               "io.github.zblach.macrest.plan.notes.plist.bak"])
       == ["io.github.zblach.macrest.plan.docs", "io.github.zblach.macrest.cleanup.ab12"], "only our own old per-plan and cleanup agents are retired")
-check(Plan.isValidID("home-docs_2"), "id ok")
 check(Plan.installProblem(bundlePath: "/Applications/macrest.app", home: "/Users/u") == nil, "/Applications is fine")
 check(Plan.installProblem(bundlePath: "/Users/u/Applications/macrest.app", home: "/Users/u") == nil, "~/Applications is fine")
 check(Plan.installProblem(bundlePath: "/private/var/folders/x/AppTranslocation/ABC/d/macrest.app", home: "/Users/u") != nil, "translocated copy refused")
 check(Plan.installProblem(bundlePath: "/Users/u/src/macrest/build/macrest.app", home: "/Users/u") != nil, "build dir refused")
-check(!Plan.isValidID("bad id") && !Plan.isValidID("a/b") && !Plan.isValidID(""), "bad ids rejected")
 
 // MARK: Retention
 check(Retention().args == ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "12"], "default retention args")
@@ -156,6 +154,11 @@ History.append(a)   // a later write without a log must not erase it
 var crashed = OperationRecord(kind: .backup, planID: "c", repoID: "r", title: "c")
 crashed.pid = 999_999
 History.append(crashed)
+if let newer = RunLock.tryAcquire(AppPaths.lock("c")) {
+    withExtendedLifetime(newer) {
+        check(!History.isAlive(crashed), "a new attempt's lock cannot revive a crashed worker")
+    }
+}
 let loaded = History.load()
 check(loaded.filter { $0.id == a.id }.count == 1, "a run shows once, computed from its start and finish events")
 check(loaded.first { $0.id == a.id }?.status == .success, "the latest finish wins")
@@ -192,6 +195,10 @@ check(killedRun?.status == .failed && killedRun?.message == "Interrupted · runn
 check(History.log(for: killed.id)?.contains("Uploading new data") == true && History.log(for: killed.id)?.contains("Scanning") == true,
       "a killed run keeps the log it had appended")
 check(HaltPolicy.consecutiveFailures(planID: "killed", in: History.load()) == 1, "an interrupted run counts toward halting")
+_ = History.reconcileWorkers()
+_ = History.reconcileWorkers()
+check(History.events(type: "attempt_finished", attempt: killed.id).count == 1,
+      "agent reconciliation seals a dead attempt exactly once")
 // the app opens read-only: its writes go to the forwarder (macrest-run), never the file
 var forwarded: [History.Event] = []
 let rowsBefore = History.events(type: "observation").count
@@ -201,6 +208,95 @@ History.observe(SnapshotObservation(planID: "p", repoKey: "r", at: Date(), count
 History.readOnly = false
 History.forwarder = nil
 check(forwarded.count == 1 && History.events(type: "observation").count == rowsBefore, "the app can't write: its facts are forwarded")
+// identity is generated, never typed (DECISIONS 37): an earlier build's config and history convert once, and a rename
+// afterwards changes nothing but the label
+let idHome = home + "-ids"
+try? FileManager.default.createDirectory(atPath: idHome, withIntermediateDirectories: true)
+setenv("MACREST_HOME", idHome, 1)
+try? #"""
+{"plans":[{"id":"br-restic-laptop","repositoryID":"repo-1a2b3c4d","paths":["/a"],"extraTags":["laptop"]},
+          {"id":"smoke","repositoryID":"repo-1a2b3c4d","paths":["/b"]}],
+ "repositories":[{"id":"repo-1a2b3c4d","name":"B2","uri":"b2:bucket:restic","password":{"stored":{}},"env":{"B2_ACCOUNT_KEY":{"stored":{}}}}]}
+"""#.write(to: AppPaths.config, atomically: true, encoding: .utf8)
+let before = ConfigStore.load()
+let oldKey = before.repositories[0].key, oldSlots = before.repositories[0].storedSlots
+var oldRun = OperationRecord(kind: .backup, planID: "br-restic-laptop", repoID: oldKey, title: "br-restic-laptop")
+oldRun.start = Date().addingTimeInterval(-7200); oldRun.end = oldRun.start.addingTimeInterval(60); oldRun.status = .success; oldRun.message = "ok"
+History.append(oldRun, log: "old log")
+History.observe(SnapshotObservation(planID: "br-restic-laptop", repoKey: oldKey, at: Date(), count: 7, newest: oldRun.end))
+History.observe(SnapshotObservation(planID: "repo:repo-1a2b3c4d", repoKey: oldKey, at: Date(), count: 212, newest: nil))
+History.recordStats(RunStats(planID: "br-restic-laptop", at: Date(), totalFiles: 1, totalBytes: 2, dataAdded: 3, duration: 4))
+History.cleanup(CleanupEvent(planID: "br-restic-laptop", repoKey: oldKey, at: Date(), kind: .pending, reason: "locked"))
+let oldSlot = Date(timeIntervalSince1970: 1_797_000_000)
+_ = History.claimSlot(planID: "br-restic-laptop", repoKey: oldKey, slot: oldSlot)
+let rowsBeforeIDs = History.events(after: 0).count
+var heldLock = RunLock.tryAcquire(AppPaths.lock("smoke"))
+check(!StableIdentity.convert() && ConfigStore.load() == before, "a backup running under its old name postpones the conversion")
+withExtendedLifetime(heldLock) {}
+heldLock = nil
+check(StableIdentity.convert() && !StableIdentity.convert(), "conversion happens once")
+var ids = ConfigStore.load()
+let lapID = ids.plan(matching: "br-restic-laptop")?.id ?? ""
+check(StableID.isValid(lapID) && ids.plans.allSatisfy { StableID.isValid($0.id) && $0.repo.id == ids.repositories[0].id } && StableID.isValid(ids.repositories[0].id)
+      && ids.plans.map(\.name) == ["br-restic-laptop", "smoke"] && ids.repositories[0].name == "B2", "every plan and repository has a UUID and keeps its name")
+check(ConfigStore.load() == ids && ConfigStore.load().plans[0].id == lapID, "ids are the same on every start")
+check(FileManager.default.fileExists(atPath: idHome + "/config-before-ids.json"), "the config from before ids is kept")
+check(ids.repositories[0].storedSlots.isSuperset(of: oldSlots) && ids.repositories[0].storedSlots.contains(ids.repositories[0].id + "/password"),
+      "Keychain: values typed into the earlier build are still found, next to the repository's own slots")
+func seenAs(_ id: String, _ what: String) {
+    check(History.load().first { $0.id == oldRun.id }?.planID == id && History.log(for: oldRun.id) == "old log"
+          && History.latestObservations()[id]?.count == 7 && History.recentStats(planID: id).count == 1
+          && History.lastCoveredSlot(planID: id) == oldSlot && History.intentCount(planID: id) == 1
+          && CleanupState.pending(History.cleanupEvents()).map(\.planID) == [id], "\(what): runs, observations, stats, claimed slots and cleanup are this plan's")
+}
+seenAs(lapID, "after conversion")
+check(History.latestObservations()["repo:" + ids.repositories[0].id]?.count == 212 && History.load().first { $0.id == oldRun.id }?.repoID == ids.repositories[0].id,
+      "after conversion: the repository's observation and rows are its own")
+// the same log with the old config back (a restored backup): the same ids again
+ConfigStore.save(before)
+check(StableIdentity.convert() && ConfigStore.load() == ids, "converting the old config again gives the same ids")
+// rename
+let healthBefore = Status.health(ids.plans[0], StatusStore.load())
+func snapshot(_ tags: [String], _ id: String) -> Snapshot {
+    try! Restic.decoder.decode(Snapshot.self, from: Data(#"{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/a"],"hostname":"mbp","tags":["\#(tags.joined(separator: "\",\""))"],"id":"\#(id)","short_id":"\#(id)"}"#.utf8))
+}
+let tagged = [snapshot(["plan:br-restic-laptop", "created-by:macrest"], "old"), snapshot(["plan-id:" + lapID, "plan:br-restic-laptop"], "new"),
+              snapshot(["laptop"], "script"), snapshot(["plan-id:other", "plan:br-restic-laptop"], "stranger")]
+let mineBefore = tagged.filter { ids.plans[0].owns(tags: $0.tags ?? []) }.map(\.id)
+check(mineBefore == ["old", "new", "script"], "matching: the id tag, the old name on snapshots without an id, the extra tags; never another plan's id (\(mineBefore))")
+let forgetBefore = Restic.forgetArgs(plan: ids.plans[0], hosts: ["mbp"]), lockBefore = AppPaths.lock(ids.plans[0].id), slotsBefore = ids.repositories[0].storedSlots
+var renamedPlan = ids.plans[0]; renamedPlan.name = "Laptop, everything"
+Commands(runner: "/nonexistent", home: nil).savePlan(renamedPlan, in: &ids)
+var renamedRepo = ids.repositories[0]; renamedRepo.name = "Backblaze"
+try? Commands(runner: "/nonexistent", home: nil).saveRepository(renamedRepo, stored: StoredSecrets(), in: &ids)
+ids = ConfigStore.load()
+check(ids.plans[0].name == "Laptop, everything" && ids.plans[0].id == lapID && ids.plans[0].repo.name == "Backblaze" && ids.plans.count == 2, "names are editable; the ids stay")
+seenAs(lapID, "after a rename")
+check(Status.health(ids.plans[0], StatusStore.load()) == healthBefore, "after a rename: same health")
+check(tagged.filter { ids.plans[0].owns(tags: $0.tags ?? []) }.map(\.id) == mineBefore
+      && ParentSelection.choose(ids.plans[0], snapshots: [tagged[0]], hosts: ["mbp"])?.id == "old", "after a rename: same snapshots, same parent")
+check(Restic.forgetArgs(plan: ids.plans[0], hosts: ["mbp"]) == forgetBefore && forgetBefore.contains("--dry-run") && forgetBefore.contains("plan-id:" + lapID) && forgetBefore.contains("plan:br-restic-laptop")
+      && !forgetBefore.contains("laptop"), "after a rename: same retention scope, and never the adopted extra tags (\(forgetBefore.joined(separator: " ")))")
+check(AppPaths.lock(ids.plans[0].id) == lockBefore && ids.repositories[0].storedSlots == slotsBefore, "after a rename: same lock and Keychain slots")
+check(History.events(type: "renamed").map(\.payload) == [#"{"from":"br-restic-laptop","kind":"plan","to":"Laptop, everything"}"#, #"{"from":"B2","kind":"repository","to":"Backblaze"}"#],
+      "renames are recorded, old and new (\(History.events(type: "renamed").map(\.payload)))")
+check(ids.plan(matching: "Laptop, everything")?.id == lapID && ids.plan(matching: lapID)?.id == lapID && ids.plan(matching: "br-restic-laptop")?.id == lapID,
+      "the command line finds a plan by name, id or its old name")
+// a new plan takes the freed name: a new id, and a label the renamed plan's retention can't match
+var reuse = Plan(name: "br-restic-laptop", repo: ids.repositories[0], paths: ["/c"])
+check(ids.nameProblem(reuse.name, planID: "") == nil && ids.nameProblem("LAPTOP, everything", planID: "") != nil, "a freed name can be used again; a taken one can't")
+Commands(runner: "/nonexistent", home: nil).savePlan(reuse, in: &ids)
+reuse = ids.plans.last!
+check(StableID.isValid(reuse.id) && reuse.id != lapID && ids.plan(matching: "br-restic-laptop")?.id == reuse.id && reuse.labelTag(others: ids.plans) == nil
+      && ids.plans[0].labelTag(others: ids.plans) == "plan:Laptop  everything" && !reuse.owns(tags: ["plan:br-restic-laptop"]),
+      "a new plan under an old name shares neither history nor snapshots, and isn't tagged with it")
+check(History.lastCoveredSlot(planID: reuse.id) == nil, "a new plan under an old name starts with no history")
+check(History.events(after: 0).count == rowsBeforeIDs + 5 + 2, "conversion and renames only append (\(History.events(after: 0).count - rowsBeforeIDs) rows)")
+// stored values: which slots to read comes from the config, not from the request
+var forged = ids.repositories[0]; forged.id = "x"; forged.legacyKeys = ["someone-elses"]
+check(forged.filed(as: ids.saved(forged)).slotKeys == ids.repositories[0].slotKeys, "a request can't name another repository's Keychain slots")
+setenv("MACREST_HOME", home, 1)
+try? FileManager.default.removeItem(atPath: idHome)
 // a legacy `runs` table converts once, losslessly, and is kept as runs_legacy
 let legacyHome = home + "-legacy"
 try? FileManager.default.createDirectory(atPath: legacyHome, withIntermediateDirectories: true)
@@ -251,7 +347,7 @@ if let old = try? JSONDecoder().decode(Config.self, from: Data(#"{"repos":[{"id"
 } else { check(false, "pre-refactor config decodes") }
 check(Repo(uri: "/a/b").key == Repo(uri: "/a/b/").key && Repo(uri: "/a/b").key != Repo(uri: "/a/c").key, "repo key ignores trailing slash, differs by location")
 check(Schedule(kind: .daily).expectedWindowHours == 26 && Schedule(kind: .interval, intervalHours: 6).expectedWindowHours == 13, "derived overdue windows")
-check(Plan(id: "a").matchTags == ["plan:a"] && Plan(id: "a", extraTags: ["laptop"]).matchTags == ["laptop"], "match tags: own tag, or adopted tags")
+check(Plan(id: "a").owns(tags: ["plan:a"]) && !Plan(id: "a").owns(tags: ["laptop"]) && Plan(id: "a", extraTags: ["laptop"]).owns(tags: ["laptop"]), "match tags: own tag, or adopted tags")
 
 check(SecretResolver.shellQuote("a'b") == "'a'\\''b'", "shell quoting")
 // Scoped Keychain access (DECISIONS 24): no code path shells out to `security`, and listing never asks for secrets.
@@ -267,6 +363,23 @@ if let r = storeSrc.range(of: "func existingItems"), let e = storeSrc[r.upperBou
 check((try? Shell.capture("printf 'secret\\n\\n'")) == "secret", "capture trims trailing newlines")
 check((try? Shell.capture("exit 3")) == nil, "failing command throws")
 check((try? Shell.capture("sleep 5", timeout: 0.5)) == nil, "slow command times out")
+do {  // the deadline takes the whole tree: a grandchild holding stdout can't keep the read open
+    let t0 = Date()
+    check((try? Shell.capture("sleep 30 & echo hi; wait", timeout: 0.5)) == nil && Date().timeIntervalSince(t0) < 5,
+          "timeout kills grandchildren too (\(Date().timeIntervalSince(t0))s)")
+    let c = try? SpawnedProcess.capture("/bin/echo", ["--", "-x"], timeout: 5)
+    check(c?.status == 0 && String(decoding: c?.stdout ?? Data(), as: UTF8.self) == "-- -x\n", "capture returns stdout and status")
+}
+do {  // an unreadable config is reported and left alone, never moved aside or treated as empty
+    let saved = try? Data(contentsOf: AppPaths.config)
+    try? Data("{ not json".utf8).write(to: AppPaths.config)
+    let bad = ConfigStore.load(), again = ConfigStore.load()
+    check(bad.loadFailed && again.loadFailed && bad.loadError?.contains("JSON") == true
+          && FileManager.default.fileExists(atPath: AppPaths.config.path), "invalid config: loadFailed, file untouched (\(bad.loadError ?? "-"))")
+    ConfigStore.save(bad)
+    check((try? Data(contentsOf: AppPaths.config)) == Data("{ not json".utf8), "nothing saves over an invalid config")
+    if let s = saved { try? s.write(to: AppPaths.config) } else { try? FileManager.default.removeItem(at: AppPaths.config) }
+}
 
 let secretFile = home + "/pw.txt"
 try? "filepw\n".write(toFile: secretFile, atomically: true, encoding: .utf8)
@@ -283,10 +396,15 @@ if let e = try? ResticEnv.make(repo: Repo(uri: "/r", password: .file(secretFile)
 let logPlan = Plan(id: "lp", repo: Repo(id: "lr", uri: "/lr"), paths: ["/x"], schedule: Schedule(kind: .daily))
 let t10 = ResticDate.parse("2026-12-18T10:00:00Z")!
 var okRun = OperationRecord(kind: .backup, planID: "lp", repoID: "", title: "lp"); okRun.status = .success; okRun.end = t10.addingTimeInterval(7200)
-let seen = SnapshotObservation(planID: "lp", repoKey: "", at: t10, count: 5, newest: t10)
-check(FreshnessCheck.newestKnown(logPlan, observation: seen, history: []) == t10, "newest snapshot from the latest observation")
-check(FreshnessCheck.newestKnown(logPlan, observation: seen, history: [okRun]) == t10.addingTimeInterval(7200), "a later successful run counts as a newer snapshot")
-check(FreshnessCheck.newestKnown(logPlan, observation: nil, history: []) == nil, "nothing recorded: unknown, not overdue")
+okRun.repoID = logPlan.repo.ident
+okRun.start = t10.addingTimeInterval(7100)
+let seen = SnapshotObservation(planID: "lp", repoKey: logPlan.repo.ident, at: t10, count: 5, newest: t10)
+var evidence = StatusInputs(config: Config(), observations: ["lp": seen], now: t10)
+check(Protection(logPlan, evidence).state == .fresh, "observed matching snapshot")
+evidence.history = [okRun]
+check(Protection(logPlan, evidence).state == .unchecked, "a later successful run still needs verification")
+evidence.observations["lp"] = SnapshotObservation(planID: "lp", repoKey: logPlan.repo.ident, at: okRun.end!, count: 0, newest: nil)
+check(Status.health(logPlan, evidence) == .overdue(nil), "a later empty listing overrides success")
 check(FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(27 * 3600)) != .missing
       && !FreshnessCheck.evaluate(logPlan, newest: t10, now: t10.addingTimeInterval(27 * 3600)).isOK, "an old recorded snapshot is overdue")
 
@@ -384,38 +502,104 @@ if case .progress(let p) = line(#"{"message_type":"status","percent_done":0.16,"
     check(p.scanFinished == false, "no seconds_remaining yet: still scanning, totals provisional")
 } else { check(false, "status parses") }
 if case .progress(let p) = line(#"{"message_type":"status","percent_done":0.14,"total_files":2000000,"files_done":10,"total_bytes":267940000000,"bytes_done":36940000000,"seconds_remaining":5400,"current_files":["/Users/z/a.mov"]}"#) {
-    check(p.scanFinished == true && p.currentFile == "/Users/z/a.mov", "seconds_remaining: scan finished; current file kept")
+    check(p.scanFinished == false && p.currentFile == "/Users/z/a.mov", "seconds_remaining is only an estimate; current file kept")
 } else { check(false, "status with eta parses") }
 if case .file(let a, let item, let b) = line(#"{"message_type":"verbose_status","action":"modified","item":"/x/b1","duration":0.01,"data_size":2000000,"data_size_in_repo":2000214}"#) {
-    check(a == "modified" && item == "/x/b1" && b == 2000214, "verbose_status: action, item, bytes added to the repository")
+    check(a == .modified && item == "/x/b1" && b == 2000214, "verbose_status: action, item, bytes added to the repository")
 } else { check(false, "verbose_status parses") }
 if case .error(let item, let m) = line(#"{"message_type":"error","error":{"message":"open /x/secret: permission denied"},"during":"archival","item":"/x/secret"}"#) {
     check(item == "/x/secret" && m.contains("permission denied"), "error lines are recognised")
 } else { check(false, "error parses") }
 var clockT = Date(timeIntervalSince1970: 1000)
 let tracker = ActivityTracker(parent: "s2 · Mac · 19 Dec", expectedTotalBytes: 230_000_000_000, expectedNewBytes: 1_000_000_000, clock: { clockT })
-check(tracker.snapshot.phase == "Loading the repository index", "before any output: loading the index")
+check(tracker.snapshot.phase == .index, "before any output: loading the index")
 _ = tracker.feed(line(#"{"message_type":"status","percent_done":0.1,"total_files":500,"files_done":0,"total_bytes":5000000,"bytes_done":500000}"#))
-check(tracker.snapshot.phase == "Scanning" && ProgressText.fraction(tracker.snapshot) == nil && ProgressText.headline(tracker.snapshot).hasPrefix("Scanning · 500 files"),
+check(tracker.snapshot.phase == .scanning && ProgressText.fraction(tracker.snapshot) == nil && ProgressText.headline(tracker.snapshot).hasPrefix("Scanning · 500 files"),
       "scanning: no percentage, 'Scanning · N files, X found' (\(ProgressText.headline(tracker.snapshot)))")
 clockT += 2
+_ = tracker.feed(line(#"{"message_type":"verbose_status","action":"scan_finished"}"#))
 _ = tracker.feed(line(#"{"message_type":"status","percent_done":0.5,"total_files":1000,"files_done":500,"total_bytes":10000000,"bytes_done":5000000,"seconds_remaining":30}"#))
 for i in 0..<30 { _ = tracker.feed(line(#"{"message_type":"verbose_status","action":"unchanged","item":"/x/f\#(i)","data_size":0,"data_size_in_repo":0}"#)) }
-check(tracker.snapshot.phase == "Checking unchanged files" && ProgressText.headline(tracker.snapshot).hasPrefix("Checking"),
+check(tracker.snapshot.phase == .checking && ProgressText.headline(tracker.snapshot).hasPrefix("Checking"),
       "after the scan, unchanged files: 'Checking … against the repository'")
 clockT += 2
 _ = tracker.feed(line(#"{"message_type":"verbose_status","action":"new","item":"/x/new.bin","data_size":3000000,"data_size_in_repo":2500000}"#))
-check(tracker.snapshot.phase == "Uploading new data" && tracker.snapshot.uploadedBytes == 2_500_000 && tracker.snapshot.recent?.last?.hasPrefix("+ /x/new.bin") == true,
+check(tracker.snapshot.phase == .uploading && tracker.snapshot.uploadedBytes == 2_500_000 && tracker.snapshot.recent?.last?.text.hasPrefix("+ /x/new.bin") == true,
       "new data: uploading, bytes added counted, shown in recent lines")
 _ = tracker.feed(line(#"{"message_type":"status","percent_done":0.4,"total_files":1000,"files_done":400,"total_bytes":10000000,"bytes_done":4000000,"seconds_remaining":30}"#))
 check(ProgressText.fraction(tracker.snapshot) == 0.5, "the bar never goes backwards")
 clockT += 10
 _ = tracker.feed(line(#"{"message_type":"status","percent_done":0.7,"total_files":1000,"files_done":700,"total_bytes":10000000,"bytes_done":7000000,"seconds_remaining":10}"#))
-check(tracker.snapshot.phase == "Checking unchanged files" && tracker.snapshot.readBytesPerSec != nil, "no upload for a while: back to checking; read rate known")
+check(tracker.snapshot.phase == .checking && tracker.snapshot.readBytesPerSec != nil, "no upload for a while: back to checking; read rate known")
 for i in 0..<25 { _ = tracker.feed(line(#"{"message_type":"error","error":{"message":"denied"},"item":"/x/e\#(i)"}"#)) }
 check(tracker.snapshot.errors == 25 && tracker.snapshot.recent?.count == 20, "errors counted; recent lines capped at 20")
 _ = tracker.feed(line(#"{"message_type":"summary","files_new":1,"data_added":2500000,"total_bytes_processed":10000000,"total_duration":12.5}"#))
-check(tracker.snapshot.phase == "Saving the snapshot", "summary: saving the snapshot")
+check(tracker.snapshot.phase == .saving, "summary: saving the snapshot")
+check(ProgressText.timeLeft(tracker.snapshot) == nil && ProgressText.fraction(tracker.snapshot) == nil, "saving: no time left, indeterminate bar")
+
+// Time left (DECISIONS 30, amended). A finalize-phase stream as restic sends it: everything read, the last packs
+// uploading, and restic's own seconds_remaining exploding. None of it may reach the screen.
+var fClock = Date(timeIntervalSince1970: 5000)
+let fin = ActivityTracker(clock: { fClock })
+for i in 0...40 {
+    fClock += 1
+    let done = min(268_000_000_000, Int64(i) * 6_700_000_000)
+    _ = fin.feed(line(#"{"message_type":"status","percent_done":\#(Double(done) / 268e9),"total_files":900000,"files_done":\#(i * 22000),"total_bytes":268000000000,"bytes_done":\#(done),"seconds_remaining":\#(i < 40 ? 600 : 66806485000)}"#))
+}
+check(fin.snapshot.phase == .finalizing && ProgressText.timeLeft(fin.snapshot) == nil
+      && ProgressText.fraction(fin.snapshot) == nil && !ProgressText.activity(fin.snapshot).contains("left"),
+      "finishing: restic's exploding estimate is ignored; no time left, indeterminate bar (\(ProgressText.activity(fin.snapshot)))")
+// estimating first, then a real estimate, then "slowed down" when the rate collapses
+var eClock = Date(timeIntervalSince1970: 9000)
+let etaT = ActivityTracker(usualSeconds: 3900, clock: { eClock })
+var eDone: Int64 = 0
+func eFeed(_ add: Int64, final: Bool = true) {
+    if final { _ = etaT.feed(.scanFinished) }
+    eClock += 1; eDone += add
+    _ = etaT.feed(line(#"{"message_type":"status","percent_done":\#(Double(eDone) / 1e10),"total_files":10,"files_done":1,"total_bytes":10000000000,"bytes_done":\#(eDone)\#(final ? #","seconds_remaining":5"# : "")}"#))
+    _ = etaT.feed(line(#"{"message_type":"verbose_status","action":"unchanged","item":"/x","data_size":0,"data_size_in_repo":0}"#))
+}
+for _ in 0..<5 { eFeed(10_000_000) }
+check(ProgressText.timeLeft(etaT.snapshot) == "usually about 1 h 5 min", "before the rate is known: the plan's usual duration (\(ProgressText.timeLeft(etaT.snapshot) ?? "nil"))")
+for _ in 0..<20 { eFeed(10_000_000) }
+check(ProgressText.timeLeft(etaT.snapshot)?.hasPrefix("about ") == true && ProgressText.timeLeft(etaT.snapshot)?.hasSuffix(" left") == true,
+      "after 15 s and 1%: an estimate (\(ProgressText.timeLeft(etaT.snapshot) ?? "nil"))")
+for _ in 0..<6 { eFeed(100_000) }
+check(ProgressText.timeLeft(etaT.snapshot) == "slowed down", "rate under 10% of the run's median: slowed down (\(ProgressText.timeLeft(etaT.snapshot) ?? "nil"))")
+// duration formatting: two units, never negative, never raw hours, capped at a week
+check(ProgressText.duration(-5) == "under a minute" && ProgressText.duration(.nan) == "more than a week" && ProgressText.duration(.infinity) == "more than a week"
+      && ProgressText.duration(59) == "under a minute" && ProgressText.duration(12 * 60) == "12 min" && ProgressText.duration(130 * 60) == "2 h 10 min"
+      && ProgressText.duration(3 * 86400 + 4 * 3600) == "3 days 4 h" && ProgressText.duration(8 * 86400) == "more than a week",
+      "durations: under a minute, minutes, hours and minutes, days and hours, more than a week")
+// property: random and edge streams (zero rate, rate dropping to nothing, totals shrinking, done past total) never
+// produce a negative, raw-hours or beyond-a-week time left, and never one while finishing or saving
+var rng = SystemRandomNumberGenerator()
+var badETA: [String] = []
+for _ in 0..<200 {
+    var pc = Date(timeIntervalSince1970: 0)
+    let t = ActivityTracker(usualSeconds: Bool.random(using: &rng) ? Double.random(in: 1...900_000, using: &rng) : nil, clock: { pc })
+    var total = Int64.random(in: 0...500_000_000_000, using: &rng), done: Int64 = 0
+    for _ in 0..<Int.random(in: 1...120, using: &rng) {
+        pc += Double.random(in: 0.1...30, using: &rng)
+        switch Int.random(in: 0..<6, using: &rng) {
+        case 0: break                                                       // stalled
+        case 1: total = max(0, total - Int64.random(in: 0...1_000_000_000, using: &rng))   // shrinking
+        case 2: done += Int64.random(in: 0...50_000_000_000, using: &rng)                  // a burst, maybe past total
+        default: done += Int64.random(in: 0...200_000_000, using: &rng)
+        }
+        let fin = Bool.random(using: &rng)
+        _ = t.feed(line(#"{"message_type":"status","percent_done":\#(total > 0 ? min(1.5, Double(done) / Double(total)) : 0),"total_files":5,"files_done":1,"total_bytes":\#(total),"bytes_done":\#(done)\#(fin ? #","seconds_remaining":\#(Int.random(in: 0...Int(Int32.max), using: &rng))"# : "")}"#))
+        if Bool.random(using: &rng) { _ = t.feed(line(#"{"message_type":"verbose_status","action":"new","item":"/y","data_size":10,"data_size_in_repo":10}"#)) }
+        let snap = t.snapshot, text = ProgressText.timeLeft(snap) ?? ""
+        let hours = text.range(of: #"(\d+) h"#, options: .regularExpression).flatMap { Int(text[$0].dropLast(2)) } ?? 0
+        let days = text.range(of: #"(\d+) days"#, options: .regularExpression).flatMap { Int(text[$0].dropLast(5)) } ?? 0
+        if (snap.etaSeconds ?? 0) < 0 || text.contains("-") || hours >= 48 || days > 7
+            || (!ProgressText.estimablePhases.contains(snap.phase ?? .index) && !text.isEmpty) {
+            badETA.append("\(snap.phase?.label ?? "?"): \(text)")
+        }
+    }
+}
+check(badETA.isEmpty, "time left over 200 random streams stays sane (\(badETA.prefix(3)))")
 let snapsP = try! Restic.decoder.decode([Snapshot].self, from: Data(#"""
 [{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/Users/alex"],"hostname":"Mac","id":"old","short_id":"old"},
  {"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/Users/alex/"],"hostname":"Mac","id":"newer","short_id":"newer"},
@@ -445,30 +629,6 @@ let skipped = HeadsUp.scan(Plan(id: "s", repo: Repo(uri: "/r"), paths: [sparseDi
 check(skipped.items.isEmpty, "an excluded folder is not walked")
 check(HeadsUp.decode(HeadsUp.encode(found.items[0])) == found.items[0], "heads-ups survive the trip from macrest-run")
 try? FileManager.default.removeItem(atPath: sparseDir)
-
-// MARK: change estimate from FSEvents (DECISIONS 31)
-func churnCheck() async {
-    let dir = NSHomeDirectory() + "/Library/Caches/macrest-churn-\(UUID().uuidString)"
-    try? FileManager.default.createDirectory(atPath: dir + "/a", withIntermediateDirectories: true)
-    try? FileManager.default.createDirectory(atPath: dir + "/b", withIntermediateDirectories: true)
-    try? Data(count: 10_000).write(to: URL(fileURLWithPath: dir + "/b/old.bin"))
-    try? await Task.sleep(nanoseconds: 2_000_000_000)
-    let plan = Plan(id: "c", repo: Repo(uri: "/r"), paths: [dir])
-    let mark = Churn.mark(plan.paths)
-    check(mark.volumes[dir] != nil, "a local volume has an FSEvents journal")
-    try? await Task.sleep(nanoseconds: 1_100_000_000)
-    try? Data(repeating: 7, count: 300_000).write(to: URL(fileURLWithPath: dir + "/a/new.bin"))
-    try? Data(repeating: 8, count: 200_000).write(to: URL(fileURLWithPath: dir + "/a/second.bin"))
-    try? await Task.sleep(nanoseconds: 3_000_000_000)  // let the journal catch up
-    let est = Churn.estimate(plan, since: mark)
-    check(est?.files == 2 && (est?.bytes ?? 0) >= 500_000 && (est?.bytes ?? 0) < 700_000,
-          "changes since the mark: the two new files, not the old one (\(String(describing: est)))")
-    let moved = Churn.Mark(eventID: mark.eventID, at: mark.at, volumes: [dir: "00000000-0000-0000-0000-000000000000"])
-    check(Churn.estimate(plan, since: moved) == nil, "a different volume UUID (journal reset, disk replaced): no estimate, use history")
-    check(!Churn.usable(mark, paths: [dir, "/Volumes/nfs-share"]), "a source with no journal (network, FUSE): no estimate")
-    try? FileManager.default.removeItem(atPath: dir)
-}
-await churnCheck()
 
 // MARK: failed after success: warnings and cleanup (DECISIONS 32)
 let composed = RunMessage.compose("5 GB added · 8 new, 7 changed", warnings: [RunMessage.cleanupPrefix + "repository locked", "37 files unreadable"])
@@ -541,18 +701,6 @@ if let e = try? ResticEnv.make(repo: Repo(uri: "/r", password: .stored, env: ["A
 } else { check(false, "stored env") }
 check((try? ResticEnv.make(repo: Repo(uri: "/no-such-repo-\(UUID().uuidString)", password: .stored), base: [:])) == nil,
       "missing stored password is an error, not an empty password")
-
-let spec = EnvSpec.parse("""
-# comment
-B2_ACCOUNT_ID=$keychain(restic-b2-keyid, restic)
-CMD=$cmd(op read op://V/i/f)
-F=$file(~/k.txt)
-PLAIN=abc=def
-""")
-check(spec.sources["B2_ACCOUNT_ID"] == .keychain(service: "restic-b2-keyid", account: "restic"), "env keychain ref parses")
-check(spec.sources["CMD"] == .command("op read op://V/i/f") && spec.sources["F"] == .file("~/k.txt"), "env cmd/file parse")
-check(spec.sources["PLAIN"] == .stored && spec.stored["PLAIN"] == "abc=def", "plain env value is stored, '=' preserved")
-check(EnvSpec.parse(EnvSpec.format(sources: spec.sources, stored: spec.stored)).sources == spec.sources, "env text round-trips")
 
 // MARK: freshness
 let snaps = try! Restic.decoder.decode([Snapshot].self, from: Data("""
@@ -644,25 +792,6 @@ var keepPlan = Config(); keepPlan.plans = [Plan(id: "gone", repo: typedRepo, pat
 keepPlan.deletePlan("gone")
 check(keepPlan.plans.isEmpty && keepPlan.repositories.count == 1, "deleting a backup keeps its repository")
 
-check(Endpoint.of("sftp:user@nas.example:/tank/restic") == .init(host: "nas.example", port: 22), "sftp short form")
-check(Endpoint.of("sftp:nas:/tank") == .init(host: "nas", port: 22), "sftp without user")
-check(Endpoint.of("sftp://user@nas.example:2222//tank") == .init(host: "nas.example", port: 2222), "sftp URL with port")
-check(Endpoint.of("rest:https://user:pw@backup.example/repo") == .init(host: "backup.example", port: 443), "rest https")
-check(Endpoint.of("rest:http://10.0.0.5:8000/") == .init(host: "10.0.0.5", port: 8000), "rest http with port")
-check(Endpoint.of("s3:s3.amazonaws.com/bucket") == .init(host: "s3.amazonaws.com", port: 443), "s3 without scheme")
-check(Endpoint.of("s3:http://minio.local:9000/bucket") == .init(host: "minio.local", port: 9000), "s3 with scheme and port")
-check(Endpoint.of("b2:bucket:path") == nil && Endpoint.of("/Volumes/x/restic") == nil && Endpoint.of("rclone:r:p") == nil,
-      "no endpoint for b2, local paths or rclone")
-let sshCfg = home + "/ssh_config"
-try? "Host nas\n  HostName 10.0.0.5\n  Port 2222\nHost hop\n  HostName 10.0.0.6\n  ProxyJump bastion\n".write(toFile: sshCfg, atomically: true, encoding: .utf8)
-check(Endpoint.target(for: Repo(uri: "sftp:user@nas:/tank"), sshConfig: sshCfg) == .init(host: "10.0.0.5", port: 2222),
-      "sftp alias resolved through ssh config")
-check(Endpoint.target(for: Repo(uri: "sftp:hop:/tank"), sshConfig: sshCfg) == nil, "proxied sftp host is left to restic")
-check(Endpoint.target(for: Repo(uri: "sftp:nas:/tank", flags: ["-o", "sftp.command=ssh nas -s sftp"]), sshConfig: sshCfg) == nil,
-      "custom sftp flags are left to restic")
-check(Endpoint.target(for: Repo(uri: "sftp://nas:2200//tank"), sshConfig: sshCfg) == .init(host: "10.0.0.5", port: 2200),
-      "an explicit port in the URI wins over ssh config")
-check(Endpoint.parseSSHConfig("hostname h\nport 22\nproxyjump none\nproxycommand none\n")! == ("h", 22, false), "ssh -G parse")
 check(Preflight.sourceProblem(["/nonexistent-macrest-source"])?.contains("does not exist") == true, "missing source reported")
 check(Preflight.sourceProblem(["/tmp"]) == nil, "readable source passes")
 /// Whether a process whose command line contains `pattern` is still running.
@@ -674,34 +803,6 @@ func survivors(_ pattern: String) -> Bool {
     try? p.run(); p.waitUntilExit()
     return p.terminationStatus == 0
 }
-func hookChecks() async {
-    let ok = await Hook.run("true", timeout: 5)
-    check(ok == .ok, "hook exit 0 is ok")
-    let bad = await Hook.run("echo nope >&2; exit 3", timeout: 5)
-    check(bad == .failed(3, "nope"), "hook failure keeps exit code and output")
-    let t0 = Date()
-    if case .timedOut = await Hook.run("sleep 30", timeout: 0.5) {} else { check(false, "hook times out") }
-    check(Date().timeIntervalSince(t0) < 5, "hook timeout is enforced")
-    let t1 = Date()
-    let bg = await Hook.run("sleep 30 & echo started", timeout: 10)
-    check(bg == .ok && Date().timeIntervalSince(t1) < 5, "a hook that leaves a background process returns at once")
-    let envd = await Hook.run("test \"$MACREST_PLAN\" = p1", timeout: 5, env: ["MACREST_PLAN": "p1"])
-    check(envd == .ok, "hook gets plan env")
-    // Stop takes the whole tree: the command and anything it started.
-    let stopJob = ResticJob()
-    Task { try? await Task.sleep(nanoseconds: 300_000_000); stopJob.cancel() }
-    let stoppedHook = await Hook.run("sleep 31.7 & sleep 31.8", timeout: 20, job: stopJob)
-    try? await Task.sleep(nanoseconds: 3_000_000_000)  // background children ignore SIGINT; SIGTERM follows after 2 s
-    check(stoppedHook == .cancelled && !survivors("sleep 31.7") && !survivors("sleep 31.8"),
-          "stopping a setup command leaves none of its processes running")
-}
-await hookChecks()
-
-// MARK: pre-start prompt (transport needs a run loop; only the no-answer path is checked here)
-@MainActor func promptTimeout() async -> PreStartPrompt.Answer { await PreStartPrompt.ask(planID: "p", timeout: 0.2) }
-let promptAnswer = await promptTimeout()
-check(promptAnswer == .run, "no answer to the pre-start prompt means run")
-
 // MARK: host identity
 let seeded = HostIdentity.make(seed: "alexs-mbp", machineHostname: "alexs-mbp.lan.example")
 check(seeded.name == "alexs-mbp" && seeded.knownHosts == ["alexs-mbp.lan.example"], "identity seeds from LocalHostName, remembers machine hostname")
@@ -714,7 +815,7 @@ check(renamed?.name == "renamed-box" && renamed?.knownHosts.first == idA.name, "
 check(HostIdentity.current().name == "renamed-box", "rename persists")
 check((try? HostIdentity.rename(to: "bad name")) == nil, "invalid rename rejected")
 let fa = Restic.forgetArgs(plan: Plan(id: "p"), hosts: ["a", "b"]).joined(separator: " ")
-check(fa.contains("--host a --host b") && fa.contains("--group-by tags") && fa.contains("--tag plan:p"), "forget scoped to install hosts, grouped by tags")
+check(fa.contains("--host a --host b") && fa.contains("--group-by  --tag plan-id:p --tag plan:p"), "forget scoped to install hosts and the plan's tags, as one group")
 
 // MARK: end-to-end runner against a fake restic
 @MainActor
@@ -723,8 +824,12 @@ func endToEnd() async {
     let script = """
     #!/bin/bash
     case "$1" in
+      forget)
+        case "$*" in *--dry-run*) cat "$MACREST_HOME/forget.json" 2>/dev/null || echo "[]" ;; *) echo "$@" >> "$MACREST_HOME/forgot.txt" ;; esac
+        exit 0 ;;
       version) echo "restic 0.99.1 compiled with go1.99 on darwin/arm64"; exit 0 ;;
       backup)
+        case "$*" in *plan:leaky*) echo "$(cat "$RESTIC_PASSWORD_FILE") $AWS_SECRET_ACCESS_KEY rest:https://alex:userinfo-SECRET-7731@nas/" >&2; exit 3 ;; esac
         case "$*" in *plan:share*) echo "backup" >> "$MACREST_HOME/share-marks.txt" ;; esac
         case "$*" in *plan:shareslow*) sleep 1 ;; esac
         case "$*" in *plan:stoptree*) sleep 32.5 & sleep 32.6 ;; esac
@@ -732,6 +837,7 @@ func endToEnd() async {
         echo "$@" > "$MACREST_HOME/restic-args.txt"
         echo '{"message_type":"status","percent_done":0.5,"total_files":2,"files_done":1,"total_bytes":100,"bytes_done":50}'
         echo '{"message_type":"summary","files_new":2,"files_changed":0,"data_added":100,"snapshot_id":"deadbeef"}'
+        if [[ -f "$MACREST_HOME/incomplete" ]]; then exit 3; fi
         exit 0 ;;
       snapshots)
         echo '[{"time":"2026-12-18T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s1","short_id":"s1"},{"time":"2026-12-19T10:00:00Z","tree":"t","paths":["/a"],"hostname":"'"$MACREST_TEST_HOST"'","tags":["plan:e2e","laptop"],"id":"s2","short_id":"s2"},{"time":"2026-12-19T11:00:00Z","tree":"t","paths":["/a"],"hostname":"elsewhere","tags":["plan:e2e"],"id":"s3","short_id":"s3"},{"time":"2026-12-17T09:00:00Z","tree":"t","paths":["'"$MACREST_HOME"'"],"hostname":"'"${MACREST_TEST_PARENT_HOST:-nobody}"'","tags":["laptop-old"],"id":"s4","short_id":"s4"}]'
@@ -762,6 +868,13 @@ func endToEnd() async {
     check(History.load().contains { $0.planID == "e2e" }, "a deleted backup's history stays in the log")
     ConfigStore.save(cfg)
     let obs = History.latestObservations()["e2e"]
+    History.listingFailed(dest, plans: cfg.plans)
+    let failedCheck = History.latestObservations()["e2e"]
+    check(failedCheck?.failedAt != nil && failedCheck?.newest == obs?.newest, "an unavailable listing preserves the last successful evidence")
+    History.observeListing([], repo: dest, plans: cfg.plans, hosts: [])
+    let emptyCheck = History.latestObservations()["e2e"]
+    check(emptyCheck?.failedAt == nil && emptyCheck?.count == 0 && emptyCheck?.newest == nil,
+          "a successful empty listing clears old evidence and the error")
     check(obs?.count == 2 && obs?.newest == ResticDate.parse("2026-12-19T10:00:00Z"),
           "a backup records what the repository shows for the plan: this install's matching snapshots (\(String(describing: obs)))")
     check(rec.map { History.log(for: $0.id)?.contains("macrest backup") == true } == true, "run log recorded for the backup")
@@ -829,32 +942,162 @@ func endToEnd() async {
           "broker never reads a stored slot for a repository that isn't saved")
     ConfigStore.save(cfg)
 
-    // Setup and teardown around a run; restic only starts once setup succeeded.
+    // Removing snapshots can't be undone (DECISIONS 38): out-of-the-ordinary removals are previewed and held.
+    func wouldRemove(_ n: Int, of total: Int) {
+        func snaps(_ r: Range<Int>) -> String {
+            r.map { #"{"time":"2026-11-\#(String(format: "%02d", $0 % 28 + 1))T10:00:00Z","tree":"t","paths":["/a"],"hostname":"mbp","tags":["plan:x"],"id":"snap\#($0)","short_id":"snap\#($0)"}"# }.joined(separator: ",")
+        }
+        try? "[{\"tags\":null,\"keep\":[\(snaps(n..<total))],\"remove\":[\(snaps(0..<n))]}]".write(toFile: home + "/forget.json", atomically: true, encoding: .utf8)
+    }
+    func forgotten() -> [String] { ((try? String(contentsOfFile: home + "/forgot.txt", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init) }
+    try? FileManager.default.removeItem(atPath: home + "/forgot.txt")
+    var guarded = cfg
+    let gid = StableID.new(), nid = StableID.new()
+    var converted = Plan(id: gid, name: "Converted", repo: dest, paths: [home]); converted.legacyNames = ["was-a-name"]
+    guarded.plans = [converted, Plan(id: nid, name: "New", repo: dest, paths: [home])]
+    ConfigStore.save(guarded)
+    // Inject failures at the actual SQLite boundary in the disposable fixture.
+    func rejectEvent(_ type: String) {
+        check(sqlite("CREATE TRIGGER refuse_event BEFORE INSERT ON events WHEN NEW.type = '\(type)' BEGIN SELECT RAISE(ABORT, 'fixture'); END") == SQLITE_OK,
+              "install failure at \(type)")
+    }
+    func resumeWrites() { check(sqlite("DROP TRIGGER refuse_event") == SQLITE_OK, "restore history writes") }
+    rejectEvent("attempt_started")
+    let refused = await BackupRunner(planID: nid).run()
+    resumeWrites()
+    check(refused?.status == .couldntStart && History.events(type: "snapshot_saved", planID: nid).isEmpty,
+          "a failed start commit prevents the copy")
+    wouldRemove(1, of: 28)
+    rejectEvent("cleanup")
+    FileManager.default.createFile(atPath: home + "/incomplete", contents: nil)
+    let suspended = await BackupRunner(planID: nid).run()
+    try? FileManager.default.removeItem(atPath: home + "/incomplete")
+    resumeWrites()
+    check(suspended?.status == .success && suspended?.warnings?.isEmpty == false &&
+          History.events(type: "snapshot_saved", planID: nid).isEmpty && forgotten().isEmpty,
+          "failed partial suspension rolls back the snapshot event and skips deletion")
+    let stopping = BackupRunner(planID: nid)
+    let stopped = await stopping.run(onProgress: { progress in
+        if progress.phase == .retention { stopping.requestStop() }
+    })
+    check(stopped?.status == .success && stopped?.parts.warnings.isEmpty == false && forgotten().isEmpty &&
+          History.events(type: "snapshot_saved", planID: nid).count == 1,
+          "stopping retention preserves the snapshot and never deletes anything")
+    check(History.events(type: "attempt_finished", planID: nid).last?.payload.contains("cleanupCancelled") == true &&
+          History.load().first { $0.id == stopped?.id }?.parts.warnings == stopped?.parts.warnings,
+          "cleanup cancellation survives localized history replay")
+    var isolated = guarded
+    isolated.plans = [Plan(id: "lostFinish", repo: dest, paths: [home])]
+    ConfigStore.save(isolated)
+    wouldRemove(0, of: 28)
+    rejectEvent("attempt_finished")
+    let lostFinish = await BackupRunner(planID: "lostFinish").run()
+    resumeWrites()
+    ConfigStore.save(guarded)
+    check(lostFinish?.status == .success && lostFinish?.parts.warnings.isEmpty == false &&
+          History.events(type: "snapshot_saved", planID: "lostFinish").count == 1,
+          "a lost finish reports a warning and preserves the committed snapshot")
+    wouldRemove(1, of: 28)
+    let g1 = await BackupRunner(planID: gid).run()
+    History.observe(SnapshotObservation(planID: gid, repoKey: dest.ident, at: Date(), count: 28, newest: Date()))
+    let hold1 = RetentionGuard.held(planID: gid)
+    check(g1?.status == .success && forgotten().isEmpty && hold1?.reason == .regrouped && hold1?.remove.map(\.id) == ["snap0"] && hold1?.total == 28,
+          "first removal after the id conversion: held, however small, with the backup a success")
+    check(Status.health(ConfigStore.load().plans[0], StatusStore.load()).tone == .headsUp
+          && Status.health(ConfigStore.load().plans[0], StatusStore.load()).text.contains("Retention changed: 1 snapshot would be removed — review")
+          && HaltPolicy.consecutiveFailures(planID: gid, in: History.load()) == 0 && CleanupState.pending(History.cleanupEvents()).allSatisfy { $0.planID != gid },
+          "held: a heads-up, no failure, nothing to retry")
+    _ = await BackupRunner(planID: gid).run()
+    check(History.events(type: "retention_preview", planID: gid).count == 1 && forgotten().isEmpty, "the same removal isn't recorded or asked about twice")
+    // confirm: exactly the listed snapshots go, through cleanup
+    History.recordRetentionDecision(hold1!, .confirm)
+    let queued = History.queueConfirmed([History.events(type: "retention_decision", planID: gid).last!], config: ConfigStore.load())
+    check(queued == [dest.ref], "confirming queues cleanup")
+    wouldRemove(2, of: 29)
+    _ = await BackupRunner.cleanup(repositoryRef: dest.ref, now: true) { _ in }
+    let changed = RetentionGuard.held(planID: gid)
+    History.observe(SnapshotObservation(planID: gid, repoKey: dest.ident, at: Date(), count: 29, newest: Date()))
+    check(forgotten().isEmpty && changed?.reason == .changed, "even one extra snapshot needs fresh confirmation")
+    if let changed { History.recordRetentionDecision(changed, .confirm) }
+    _ = History.queueConfirmed([History.events(type: "retention_decision", planID: gid).last!], config: ConfigStore.load())
+    _ = await BackupRunner.cleanup(repositoryRef: dest.ref, now: true) { _ in }
+    check(forgotten() == ["forget --retry-lock 10m --prune -- snap0 snap1"] && RetentionGuard.held(planID: gid) == nil
+          && Status.health(ConfigStore.load().plans[0], StatusStore.load()).tone == .ok, "confirmed: removed by id, the heads-up clears (\(forgotten()))")
+    // ordinary ageing isn't held; a large removal is, for any plan
+    wouldRemove(3, of: 10)
+    History.cleanup(CleanupEvent(planID: nid, repoKey: dest.ident, at: Date(), kind: .pending))
+    FileManager.default.createFile(atPath: home + "/incomplete", contents: nil)
+    let partial = await BackupRunner(planID: nid).run()
+    try? FileManager.default.removeItem(atPath: home + "/incomplete")
+    _ = await BackupRunner.cleanup(repositoryRef: dest.ref, now: true) { _ in }
+    check(partial?.message.contains("retention deferred") == true && forgotten().count == 1,
+          "a partial backup suspends retention including already queued retries")
+    _ = await BackupRunner(planID: nid).run()
+    check(forgotten().count == 2 && RetentionGuard.held(planID: nid) == nil, "3 at once: an ordinary cleanup")
+    wouldRemove(9, of: 40)
+    _ = await BackupRunner(planID: nid).run()
+    let hold2 = RetentionGuard.held(planID: nid)
+    check(forgotten().count == 2 && hold2?.reason == .large && hold2?.remove.count == 9, "9 of 40: held")
+    // the confirmation covers that list only: another big batch is held again
+    History.recordRetentionDecision(hold2!, .confirm)
+    _ = History.queueConfirmed([History.events(type: "retention_decision", planID: nid).last!], config: ConfigStore.load())
+    wouldRemove(20, of: 40)
+    _ = await BackupRunner.cleanup(repositoryRef: dest.ref, now: true) { _ in }
+    check(forgotten().count == 2 && RetentionGuard.held(planID: nid)?.remove.count == 20, "a confirmation doesn't cover snapshots that weren't on the list")
+    // keep all: retention pauses, and no forget runs at all
+    var kept = ConfigStore.load()
+    Commands(runner: "/nonexistent", home: nil).decideRetention(RetentionGuard.held(planID: nid)!, .keep, in: &kept)
+    let previews = History.events(type: "retention_preview").count
+    _ = await BackupRunner(planID: nid).run()
+    check(ConfigStore.load().plans[1].retentionPaused && forgotten().count == 2 && History.events(type: "retention_preview").count == previews
+          && RetentionGuard.held(planID: nid) == nil && ConfigStore.load().plans[1].retentionSummary.hasPrefix("Paused"), "keep all: retention is paused, nothing is removed")
+    // unreadable preview: nothing is removed
+    try? "restic: something else".write(toFile: home + "/forget.json", atomically: true, encoding: .utf8)
+    let g3 = await BackupRunner(planID: gid).run()
+    check(forgotten().count == 2 && g3?.message.contains("nothing was removed") == true, "a dry run macrest can't read removes nothing")
+    check(!RetentionGuard.isLarge(3, of: 5) && RetentionGuard.isLarge(4, of: 5) && !RetentionGuard.isLarge(20, of: 100) && RetentionGuard.isLarge(21, of: 100),
+          "held above 3, or a fifth of the snapshots")
+    check(RetentionGuard.isLarge(3, of: 3) && RetentionGuard.isLarge(1, of: 1) && !RetentionGuard.isLarge(0, of: 0), "removing every snapshot is held")
+    do {
+        func ev(_ type: String, _ payload: String, plan: String? = nil) -> History.Event {
+            History.Event(at: Date(), planID: plan, repoKey: "", type: type, payload: payload)
+        }
+        let kept = History.Event.fromApp([ev("attempt_finished", #"{"kind":"backup","status":"ok"}"#),
+                                          ev("attempt_finished", #"{"status":"ok"}"#),
+                                          ev("attempt_finished", #"{"kind":"restore","status":"ok"}"#),
+                                          ev("retention_applied", "{}"),
+                                          ev("retention_decision", #"{"preview":999999,"decision":"confirm"}"#, plan: "nope")], held: [:])
+        check(kept.count == 1 && kept[0].payload.contains("restore"), "record refuses backup attempts, unknown types and answers to no preview")
+    }
+    check((try? Restic.parseForget("null"))?.total == 0 && (try? Restic.parseForget("")) == nil, "no matching snapshots is fine; no answer isn't")
+    try? FileManager.default.removeItem(atPath: home + "/forget.json")
+    History.cleanup(CleanupEvent(planID: gid, repoKey: dest.ident, at: Date(), kind: .done))
+    ConfigStore.save(cfg)
+
+    // A legacy destination must be explicitly reviewed.
     let marks = home + "/hook-marks.txt"
     var hooks = cfg
     var hookedDest = dest; hookedDest.id = "hooked-repo"
     hookedDest.setupCommand = "echo setup:$MACREST_PLAN >> \(marks)"; hookedDest.teardownCommand = "echo teardown >> \(marks)"
-    var failingDest = dest; failingDest.id = "failing-repo"
-    failingDest.setupCommand = "echo pool missing >&2; exit 1"; failingDest.teardownCommand = "echo teardown-after-fail >> \(marks)"
-    hooks.plans = [Plan(id: "hooked", repo: hookedDest, paths: [home]), Plan(id: "nosetup", repo: failingDest, paths: [home])]
+    hooks.plans = [Plan(id: "hooked", repo: hookedDest, paths: [home]), Plan(id: "also-hooked", repo: hookedDest, paths: [home])]
     ConfigStore.save(hooks)
-    let okHooked = await BackupRunner(planID: "hooked").run()
-    let marked = (try? String(contentsOfFile: marks, encoding: .utf8)) ?? ""
-    check(okHooked?.status == .success && marked == "setup:hooked\nteardown\n", "setup runs before the backup, teardown after (\(marked))")
     try? FileManager.default.removeItem(atPath: home + "/restic-args.txt")
-    let noStart = await BackupRunner(planID: "nosetup").run()
-    check(noStart?.status == .couldntStart && noStart?.message.contains("Setup failed (exit 1): pool missing") == true,
-          "failed setup: couldn't start, with the command's reason (\(noStart?.message ?? ""))")
-    check(!FileManager.default.fileExists(atPath: home + "/restic-args.txt"), "restic never runs after a failed setup")
-    check(((try? String(contentsOfFile: marks, encoding: .utf8)) ?? "").contains("teardown-after-fail"), "teardown runs after a failed setup too")
-    // Secrets never reach the log, run files or CLI output: scrubbed by value (password file, command source, extra
-    // variable) and by pattern (URL userinfo, NAME=value), even when a hook prints them.
+    let blocked = await BackupRunner(planID: "hooked").run()
+    check(blocked?.status == .couldntStart && blocked?.message == Repo.reviewMessage, "legacy scripts block backup")
+    check(!FileManager.default.fileExists(atPath: marks) && !FileManager.default.fileExists(atPath: home + "/restic-args.txt"),
+          "legacy scripts and backup never run before review")
+    let blockedTest = await BackupRunner.preflight(planID: "hooked") { _ in }
+    check(blockedTest != 0 && !FileManager.default.fileExists(atPath: marks), "test cannot run legacy hooks")
+    hookedDest.removeLegacyHooks()
+    try? Commands(runner: fake, home: home).saveRepository(hookedDest, stored: StoredSecrets(), in: &hooks)
+    let reviewed = ConfigStore.load().plans
+    check(reviewed.count == 2 && reviewed.allSatisfy { !$0.repo.hasHooks }, "review clears legacy scripts for both linked backups")
+    // Simulate a restic error containing credentials.
     let fileSecret = "pwfile-SECRET-8841", cmdSecret = "cmdsrc-SECRET-5512", urlSecret = "userinfo-SECRET-7731"
     try? fileSecret.write(toFile: home + "/scrub-pw", atomically: true, encoding: .utf8)
     var leaky = dest; leaky.id = "leaky-repo"
     leaky.password = .file(home + "/scrub-pw")
     leaky.env = ["AWS_SECRET_ACCESS_KEY": .command("echo \(cmdSecret)")]
-    leaky.teardownCommand = "echo \(fileSecret) \(cmdSecret) rest:https://alex:\(urlSecret)@nas/ RESTIC_REST_PASSWORD=\(urlSecret); exit 3"
     var leakCfg = hooks
     leakCfg.plans = [Plan(id: "leaky", repo: leaky, paths: [home])]
     ConfigStore.save(leakCfg)
@@ -866,52 +1109,34 @@ func endToEnd() async {
         .compactMap { try? String(contentsOfFile: AppPaths.runDir.appendingPathComponent($0).path, encoding: .utf8) }.joined()
     let cliText = History.events(after: 0).map(History.cliLine).joined(separator: "\n")
     let leakLog = leakRun.flatMap { History.log(for: $0.id) } ?? ""
-    check(leakRun != nil && leakLog.contains("teardown failed") && leakLog.contains("«redacted:RESTIC_PASSWORD»")
+    check(leakRun?.status == .failed && leakLog.contains("«redacted:RESTIC_PASSWORD»")
           && leakLog.contains("«redacted:AWS_SECRET_ACCESS_KEY»") && leakLog.contains("https://«redacted»@nas"),
-          "a hook printing secrets: the log keeps the line, with each secret redacted (\(leakLog.suffix(300)))")
+          "restic printing secrets: the log keeps the line, with each secret redacted (\(leakLog.suffix(300)))")
     check(leakRun?.restic == "0.99.1 (\(home)/restic)" && History.load().first { $0.id == leakRun?.id }?.restic == leakRun?.restic
           && (History.log(for: leakRun!.id) ?? "").contains("restic:  "), "each run records which restic ran it (\(leakRun?.restic ?? "nil"))")
     check(leaks(leakRun?.message ?? "").isEmpty, "the record a run returns (toast, notification) is scrubbed too (\(leakRun?.message ?? ""))")
     check(leaks(dbText).isEmpty && leaks(runText).isEmpty && leaks(cliText).isEmpty,
           "no secret bytes in history.sqlite, run/ files or CLI output (\(leaks(dbText)) \(leaks(runText)) \(leaks(cliText)))")
-    // Stop while setup runs (a slow microVM boot): cancelled, promptly, and teardown still runs.
-    let stopMark = home + "/stop-mark.txt"
-    var slow = hooks
-    var slowDest = dest; slowDest.id = "slow-repo"; slowDest.setupCommand = "sleep 30"; slowDest.teardownCommand = "touch \(stopMark)"
-    slow.plans = [Plan(id: "slow", repo: slowDest, paths: [home])]
-    ConfigStore.save(slow)
-    let slowRunner = BackupRunner(planID: "slow")
-    Task { @MainActor in
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        slowRunner.requestStop()
-    }
-    let stopT0 = Date()
-    let stopped = await slowRunner.run()
-    check(stopped?.status == .cancelled && Date().timeIntervalSince(stopT0) < 5, "Stop during setup cancels promptly (\(String(describing: stopped?.status)))")
-    check(FileManager.default.fileExists(atPath: stopMark), "teardown runs after a stop during setup")
-    ConfigStore.save(hooks)
-
     // Stop during the backup: restic and whatever it started (ssh, rclone) are all gone.
     var tree = hooks
     tree.plans = [Plan(id: "stoptree", repo: dest, paths: [home])]
     ConfigStore.save(tree)
     let treeRunner = BackupRunner(planID: "stoptree")
-    Task { @MainActor in
-        try? await Task.sleep(nanoseconds: 3_500_000_000)
-        treeRunner.requestStop()
-    }
-    // Meanwhile: the live file keeps being rewritten at least once a second (heartbeat), even while restic is quiet.
-    let cadence = Task { @MainActor () -> [Date] in
-        var seen: [Date] = []
-        for _ in 0..<3 {
-            try? await Task.sleep(nanoseconds: 1_100_000_000)
-            if let u = RunFiles.active().first(where: { $0.planID == "stoptree" })?.updatedAt { seen.append(u) }
+    let cadence = Task { @MainActor in
+        for _ in 0..<100 {
+            if survivors("sleep 32.6") { break }
+            try? await Task.sleep(for: .milliseconds(100))
         }
-        return seen
+        let url = AppPaths.status("stoptree")
+        let first = try? Data(contentsOf: url)
+        try? await Task.sleep(for: .seconds(1.5))
+        let unchanged = first != nil && first == (try? Data(contentsOf: url))
+        treeRunner.requestStop()
+        return unchanged
     }
     let treeRun = await treeRunner.run()
-    let beats = await cadence.value
-    check(Set(beats).count >= 2, "the live status is rewritten every second while a run is active (\(beats.count) reads, \(Set(beats).count) distinct)")
+    let unchanged = await cadence.value
+    check(unchanged, "quiet runs leave live status unchanged")
     try? await Task.sleep(nanoseconds: 1_000_000_000)
     check(treeRun?.status == .cancelled && !survivors("sleep 32.5") && !survivors("sleep 32.6"),
           "Stop during a backup leaves no restic process or child running (\(String(describing: treeRun?.status)))")
@@ -919,21 +1144,15 @@ func endToEnd() async {
 
     var pfOut: [String] = []
     let pfOK = await BackupRunner.preflight(planID: "hooked") { pfOut.append($0) }
-    check(pfOK == 0 && pfOut.last == "Ready" && pfOut.contains(Preflight.Step.setup.label), "preflight subcommand passes (\(pfOut))")
-    pfOut = []
-    let pfBad = await BackupRunner.preflight(planID: "nosetup") { pfOut.append($0) }
-    check(pfBad == 1 && pfOut.last?.hasPrefix("Couldn’t start · Setup failed") == true, "preflight subcommand reports couldn't start (\(pfOut))")
-    check(HaltPolicy.consecutiveFailures(planID: "nosetup", in: History.load()) == 1, "preflight subcommand records nothing")
+    check(pfOK == 0 && pfOut.last == "Ready", "preflight passes after destination review")
     // The editor's test: preflight on an edited (unsaved) plan, linked to its saved repository.
     var editedPlan = hooks.plans[0]; editedPlan.id = ""; editedPlan.repo = Repo()
     pfOut = []
     let pfEdited = await BackupRunner.preflight(planID: "", edited: editedPlan) { pfOut.append($0) }
-    check(pfEdited == 0 && pfOut.last == "Ready", "preflight runs on an unsaved plan from the editor (\(pfOut))")
+    check(pfEdited == 0 && pfOut.last == RunnerEvent.ready.line, "preflight runs on an unsaved plan from the editor (\(pfOut))")
 
-    // Two plans share one repository with hooks: one setup before both, one teardown after both (DECISIONS 25).
     let shareMarks = home + "/share-marks.txt"
     var shared = dest; shared.id = "shared-repo"
-    shared.setupCommand = "echo setup >> \(shareMarks)"; shared.teardownCommand = "echo teardown >> \(shareMarks)"
     var share = cfg
     share.plans = [Plan(id: "shareslow", repo: shared, paths: [home]), Plan(id: "sharefast", repo: shared, paths: [home])]
     ConfigStore.save(share)
@@ -942,16 +1161,8 @@ func endToEnd() async {
     let fastRun = await BackupRunner(planID: "sharefast").run()
     let slowDone = await slowRun
     let shareLog = ((try? String(contentsOfFile: shareMarks, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
-    check(slowDone?.status == .success && fastRun?.status == .success && shareLog == ["setup", "backup", "backup", "teardown"],
-          "shared repository: setup once, teardown once after both runs (\(shareLog))")
-    // Someone else still holds the repository: leaving doesn't tear it down.
-    try? FileManager.default.removeItem(atPath: shareMarks)
-    let other = open(RepoUse.path(shared, "users"), O_CREAT | O_RDWR, 0o600)
-    flock(other, LOCK_SH)
-    _ = await BackupRunner(planID: "sharefast").run()
-    let heldLog = ((try? String(contentsOfFile: shareMarks, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
-    check(heldLog == ["backup"], "no setup or teardown while another user holds the repository (\(heldLog))")
-    close(other)
+    check(slowDone?.status == .success && fastRun?.status == .success && shareLog == ["backup", "backup"],
+          "both shared backups complete")
     ConfigStore.save(cfg)
 
     // The cleanup agent: nothing pending → exits without reading a secret; pending → forget, then done.
@@ -961,6 +1172,7 @@ func endToEnd() async {
     cleanCfg.plans = [Plan(id: "cleanme", repo: cleanRepo, paths: [home])]
     ConfigStore.save(cleanCfg)
     var cl: [String] = []
+    History.cleanup(CleanupEvent(planID: "cleanme", repoKey: "previous-repository", at: .distantPast, kind: .pending))
     let noop = await BackupRunner.cleanup(repositoryRef: "clean-repo") { cl.append($0) }
     check(noop == 0 && cl == ["Nothing to clean up"] && !FileManager.default.fileExists(atPath: ccounter),
           "cleanup tick with nothing pending: no secrets read, no restic (\(cl))")
@@ -969,32 +1181,94 @@ func endToEnd() async {
     _ = await BackupRunner.cleanup(repositoryRef: "clean-repo") { cl.append($0) }
     check(cl == ["Cleanup not due yet"] && !FileManager.default.fileExists(atPath: ccounter), "pending but not due: still nothing read")
     cl = []
-    let forced = await BackupRunner.cleanup(repositoryRef: "clean-repo", now: true) { cl.append($0) }
+    var sawCleanup = false
+    let forced = await BackupRunner.cleanup(repositoryRef: "clean-repo", now: true) {
+        sawCleanup = StatusStore.activeCleanups().contains(cleanRepo.key)
+        cl.append($0)
+    }
+    check(sawCleanup && !StatusStore.activeCleanups().contains(cleanRepo.key), "cleanup is live until the writer releases the destination")
     check(forced == 0 && cl.contains("cleanme: cleaned up") && CleanupState.pending(History.cleanupEvents(repoKey: cleanRepo.key)).isEmpty,
           "Clean Up Now ignores the backoff and clears the pending cleanup (\(cl))")
+    var broken = cleanRepo
+    broken.env["TEST_TOKEN"] = .file(home + "/missing-secret")
+    var failing = ConfigStore.load()
+    failing.upsert(broken)
+    ConfigStore.save(failing)
+    History.cleanup(CleanupEvent(planID: "cleanme", repoKey: broken.ident, at: Date(), kind: .pending))
+    let failedCleanup = await BackupRunner.cleanup(repositoryRef: broken.ref, now: true) { _ in }
+    check(failedCleanup == 1 && CleanupState.pending(in: failing).first?.failedAttempts == 1,
+          "cleanup counts a failure if credentials cannot be read")
+    ConfigStore.save(cleanCfg)
+    try? FileManager.default.removeItem(atPath: ccounter)
+    var cleanupWriter = try? await RepoWriteLock.acquire(cleanRepo, planName: "cleanup")
+    let waitingRun = Task { @MainActor in await BackupRunner(planID: "cleanme").run() }
+    for _ in 0..<100 {
+        if RunFiles.active().contains(where: { $0.progress?.phase == .waitingCleanup }) { break }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+    check(cleanupWriter != nil && RunFiles.active().contains { $0.progress?.phase == .waitingCleanup }
+          && !FileManager.default.fileExists(atPath: ccounter), "backup waits before preflight or credential reads")
+    cleanupWriter = nil
+    let resumed = await waitingRun.value
+    check(resumed?.status == .success, "backup continues after cleanup releases its writer")
     // One writer per repository: a second writer waits, and gives up after its timeout.
-    let w1 = try? await RepoWriteLock.acquire(cleanRepo, planID: "first")
+    var w1 = try? await RepoWriteLock.acquire(cleanRepo, planName: "first")
     var waitedFor = ""
-    let w2 = try? await RepoWriteLock.acquire(cleanRepo, planID: "second", timeout: 1.5) { waitedFor = $0 }
+    let w2 = try? await RepoWriteLock.acquire(cleanRepo, planName: "second", timeout: 1.5) { waitedFor = $0 }
     check(w1 != nil && w2 == nil && waitedFor == "first", "a second writer waits for the first, then gives up (\(waitedFor))")
-    _ = w1
+    w1 = nil
     ConfigStore.save(cfg)
 
     var gone = cfg; gone.plans = [Plan(id: "usb", repo: Repo(uri: "/Volumes/macrest-selfcheck-absent/repo", password: .none), paths: [home])]
     ConfigStore.save(gone)
-    let unmounted = await BackupRunner(planID: "usb").run()
-    check(unmounted?.status == .couldntStart && unmounted?.message.contains("Is /Volumes/macrest-selfcheck-absent mounted") == true,
-          "unmounted /Volumes destination: couldn't start, before restic (\(unmounted?.message ?? ""))")
-    _ = await BackupRunner(planID: "usb").run()
-    let third = BackupRunner(planID: "usb")
+    let usbRunner = BackupRunner(planID: "usb")
+    let unmounted = await usbRunner.run()
+    check(unmounted == nil && usbRunner.quietSkip?.contains("Waiting for") == true && !History.load().contains { $0.planID == "usb" },
+          "missing volume waits before recording a failure")
+    let due = Calendar.current.startOfDay(for: Date()).addingTimeInterval(12 * 3600)
+    gone.plans[0].scheduleStart = due.addingTimeInterval(-86400)
+    ConfigStore.save(gone)
+    var started = [[String]]()
+    for day in 0...3 {
+        Scheduler.tick(now: due.addingTimeInterval(Double(day * 86400)), runner: "") { _, args in started.append(args) }
+    }
+    let outstanding = History.intents(planID: "usb")
+    let pending = Scheduler.obligation(gone.plans[0], intents: outstanding, history: [])
+    check(started.isEmpty && outstanding.count == 1 && pending.dueSince == outstanding.first?.slot, "four disconnected days keep a single original request")
+    let online = MountedVolumes(roots: ["/Volumes/macrest-selfcheck-absent": "drive"])
+    let reconnect = due.addingTimeInterval(3 * 86400 + 300)
+    Scheduler.tick(now: reconnect, runner: "", volumes: online) { _, args in started.append(args) }
+    Scheduler.tick(now: reconnect, runner: "", volumes: online) { _, args in started.append(args) }
+    check(started.count == 1 && History.intents(planID: "usb").count == 1, "overlapping ticks launch one outstanding backup on reconnect")
+    var manualSuccess = OperationRecord(kind: .backup, planID: "usb", repoID: gone.plans[0].repo.ident, title: "manual")
+    manualSuccess.start = reconnect
+    History.append(manualSuccess)
+    manualSuccess.status = .success
+    manualSuccess.end = reconnect.addingTimeInterval(30)
+    History.append(manualSuccess)
+    Scheduler.tick(now: reconnect.addingTimeInterval(1800), runner: "", volumes: online) { _, args in started.append(args) }
+    check(started.count == 1 && History.intents(planID: "usb").count == 1, "manual success clears missed days without catch-up")
+    gone.plans[0].id = "connect"
+    gone.plans[0].schedule = Schedule(kind: .connected)
+    ConfigStore.save(gone)
+    started = []
+    for offset in [0, 30, 60] {
+        Scheduler.tick(now: reconnect.addingTimeInterval(Double(offset)), runner: "", volumes: online) { _, args in started.append(args) }
+    }
+    check(started.count == 1 && History.intents(planID: "connect").count == 1, "one connection creates one request")
+    // Genuine configuration failures still halt, independent of volume availability.
+    gone.plans = [Plan(id: "halt-test", repo: dest, paths: [home + "/absent-source"])]
+    ConfigStore.save(gone)
+    _ = await BackupRunner(planID: "halt-test").run()
+    _ = await BackupRunner(planID: "halt-test").run()
+    let third = BackupRunner(planID: "halt-test")
     let r3 = await third.run()
     check(r3?.status == .couldntStart && third.transition == .halted && !third.quiet, "third couldn't-start in a row halts the plan, loudly")
-    let fourth = BackupRunner(planID: "usb")
+    let fourth = BackupRunner(planID: "halt-test")
     let r4 = await fourth.run()
     check(r4 == nil && fourth.quietSkip?.contains("halted") == true, "halted + still unavailable: tick skipped quietly, nothing recorded")
-    check(HaltPolicy.consecutiveFailures(planID: "usb", in: History.load()) == 3, "quiet skips are not recorded as failures")
-    ManualRun.request("usb")
-    let manualRun = BackupRunner(planID: "usb")
+    check(HaltPolicy.consecutiveFailures(planID: "halt-test", in: History.load()) == 3, "quiet skips are not recorded as failures")
+    let manualRun = BackupRunner(planID: "halt-test", manual: true)
     let r5 = await manualRun.run()
     check(r5?.status == .couldntStart && manualRun.manual && !manualRun.quiet, "Back Up Now ignores a halt and reports")
     ConfigStore.save(cfg)
@@ -1019,18 +1293,18 @@ let demoRuns = History.load(limit: 1000)
 check(demoRuns.count == 127, "demo history seeded (\(demoRuns.count) rows)")
 check(Set(demoRuns.map(\.status)) == [.success, .failed, .couldntStart, .cancelled, .skipped],
       "demo covers success, failure, couldn't start, skipped and cancelled")
-check(ConfigStore.load().plans.contains { $0.repo.hasHooks }, "demo config includes a repository with a setup command")
+check(!ConfigStore.load().plans.contains { $0.repo.hasHooks }, "demo uses no scripts")
 check(ConfigStore.load().repositories.contains { r in !ConfigStore.load().plans.contains { $0.repositoryID == r.ref } },
       "demo config includes a repository no backup uses")
 // The app and `macrest-run status --json` show the same thing for a fixture store (DECISIONS 35): the app's inputs,
 // assembled as AppState does, give the overview the CLI prints, and the CLI's JSON reads back to it exactly.
 let fixedNow = Date()
 let cliInputs = StatusStore.load(now: fixedNow)
-var appInputs = StatusInputs(config: ConfigStore.load(), history: History.load(), observations: History.latestObservations(),
+let appInputs = StatusInputs(config: ConfigStore.load(), history: History.load(), observations: History.latestObservations(),
                              cleanup: Dictionary(CleanupState.pending(History.cleanupEvents()).map { ($0.planID, $0) }, uniquingKeysWith: { a, _ in a }),
                              live: StatusStore.liveRuns(), hosts: HostIdentity.current().all,
-                             grants: Privacy.grants(History.events(type: "privacy")), historyAvailable: History.available, now: fixedNow)
-appInputs.snapshots = [:]
+                             grants: Privacy.grants(History.events(type: "privacy")), intents: History.intents(),
+                             historyAvailable: History.available, now: fixedNow)
 let appView = Status.overview(appInputs, scheduler: .on), cliView = Status.overview(cliInputs, scheduler: .on)
 let cliJSON = try! Status.jsonEncoder.encode(cliView)
 let readBack = try? Status.jsonDecoder.decode(Status.Overview.self, from: cliJSON)

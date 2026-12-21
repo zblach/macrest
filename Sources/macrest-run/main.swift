@@ -3,11 +3,28 @@ import ServiceManagement
 import SwiftUI
 import MacrestCore
 
-// macrest-run run <plan>
+// macrest-run run <plan id or name>
 // Headless-by-design backup runner, launched by launchd. No Dock icon, no main window: it shows the
 // Time Machine-style toast, runs restic through BackupRunner, records the result, then exits.
 
 let args = CommandLine.arguments
+// Check under the same responsibility as the actual backup. Never open a source or resolve secrets here.
+if args.count == 2, args[1] == "privacy-check" {
+    let access = Privacy.hasFullDiskAccess()
+    if History.privacyGrants.fullDiskAccess != access {
+        Privacy.recordFullDiskAccess(access)
+    }
+    exit(access ? 0 : 1)
+}
+/// A plan named on the command line, by id or current name; anything unknown is passed through to be reported.
+func planID(_ s: String) -> String { ConfigStore.load().plan(matching: s)?.id ?? s }
+// An unreadable config stops everything that acts on it: alert once, exit. Never treated as "no plans".
+if args.count >= 2, ["tick", "run", "cleanup", "preflight", "pause", "resume"].contains(args[1]) {
+    let config = ConfigStore.load()
+    if config.loadFailed { ConfigAlert.raise(config); exit(ConfigAlert.exitCode) }
+}
+// Commands that write also give an earlier build's plans and repositories their ids, once (DECISIONS 37).
+if args.count >= 2, ["record", "agent", "tick", "run", "cleanup", "preflight", "pause", "resume"].contains(args[1]) { StableIdentity.convert() }
 if args.count >= 3, args[1] == "seed-demo" {  // UI fixture: macrest-run seed-demo <dir>
     DemoSeed.write(to: args[2])
     print("Seeded demo data in \(args[2]). Run the app with MACREST_HOME=\(args[2])")
@@ -24,7 +41,7 @@ if args.count >= 3, ["test-repo", "init-repo"].contains(args[1]) {  // the app's
     Task { @MainActor in
         let config = ConfigStore.load()
         if verb == "test-repo" {
-            let r = await RepositoryTest.run(repo, stored: stored, config: config) { print($0.label); fflush(stdout) }
+            let r = await RepositoryTest.run(repo, stored: stored, config: config) { print(RunnerEvent.phase($0).line); fflush(stdout) }
             print(RepositoryTest.encode(r)); fflush(stdout)
             exit(0)
         } else {
@@ -39,14 +56,20 @@ if args.count >= 3, ["test-repo", "init-repo"].contains(args[1]) {  // the app's
 if args.count >= 4, args[1] == "secret" {  // macrest's own Keychain slots: macrest-run secret set|delete <account>
     exit(SecretSlots.main(Array(args.dropFirst(2))))
 }
+if args.count == 3, args[1] == "operation" {
+    guard let work = try? JSONDecoder().decode(RepositoryOperation.self, from: FileHandle.standardInput.readDataToEndOfFile()) else { exit(2) }
+    Task { @MainActor in exit(await work.execute(destination: args[2])) }
+    dispatchMain()
+}
 if args.count >= 2, args[1] == "record" {  // the app's facts (a restore it ran, a listing it saw), as JSON on stdin
     History.ensureExists()  // also converts an old database, so the app's first read-only open finds the tables
     let data = FileHandle.standardInput.readDataToEndOfFile()
     let dec = JSONDecoder()
     guard let events = try? dec.decode([History.Event].self, from: data) else { exit(2) }
-    let accepted = events.filter { History.Event.appTypes.contains($0.type) }
-    History.append(events: accepted)
-    if accepted.contains(where: { $0.type == "prompt_answer" }) { tick() }  // Run Now starts now, not at the next tick
+    let accepted = History.Event.fromApp(events)
+    let queued = History.queueConfirmed(accepted, config: ConfigStore.load(), recording: true)
+    // A confirmed removal is cleanup that is due now.
+    for repo in queued { launchSelf(["cleanup", repo, "--now"]) }
     exit(0)
 }
 if args.count >= 2, args[1] == "--version" { print(BuildInfo.summary); exit(0) }
@@ -73,35 +96,44 @@ if args.count >= 2, args[1] == "events" {  // macrest-run events [--since <id|IS
             FileHandle.standardError.write(Data("--since takes an event id or an ISO 8601 time\n".utf8)); exit(2)
         }
     }
-    let plan = value("--plan"), type = value("--type")
-    repeat {
-        for e in History.events(after: after, since: since, planID: plan, type: type) {
+    let plan = value("--plan").map(planID), type = value("--type")
+    func drain() {
+      while true {
+        let page = History.events(after: after, since: since, planID: plan, type: type, limit: 1000)
+        for e in page {
             print(History.cliLine(e)); after = e.id
         }
         fflush(stdout)
-        if args.contains("--follow") { Thread.sleep(forTimeInterval: 1) }
-    } while args.contains("--follow")
+        if page.count == 1000 { continue }
+        break
+      }
+    }
+    let observer = args.contains("--follow") ? HistoryObserver { drain() } : nil
+    drain()
+    if let observer, History.available { withExtendedLifetime(observer) { RunLoop.main.run() } }
     exit(History.available ? 0 : 1)
 }
-func tick() {
+/// Detached: its own process group (this process's exit doesn't end it) and its own responsible process (privacy prompts
+/// and grants are macrest-run's, DECISIONS 28).
+func launchSelf(_ a: [String]) {
     let me = CommandLine.arguments[0].hasPrefix("/") ? CommandLine.arguments[0]
         : Bundle.main.executableURL?.path ?? CommandLine.arguments[0]
-    Scheduler.tick(runner: me) { path, a in
-        // Detached: its own process group (the tick's exit doesn't end it) and its own responsible process (privacy
-        // prompts and grants are macrest-run's, DECISIONS 28).
-        let log = AppPaths.logs.appendingPathComponent((a.count > 1 ? a[1] : "tick") + ".log")
-        _ = try? SpawnedProcess.launch(path, a, env: ProcessInfo.processInfo.environment, newProcessGroup: true, outputFile: log.path)
-    }
+    let log = AppPaths.logs.appendingPathComponent((a.count > 1 ? a[1] : "tick") + ".log")
+    _ = try? SpawnedProcess.launch(me, a, env: ProcessInfo.processInfo.environment, newProcessGroup: true, outputFile: log.path)
 }
-if args.count >= 2, args[1] == "tick" { tick(); exit(0) }  // the background item, every minute (DECISIONS 20)
+func tick() { Scheduler.tick(runner: "") { _, a in launchSelf(a) } }
+if args.count >= 2, args[1] == "agent" { Agent().run() }
+if args.count >= 2, args[1] == "tick" { tick(); exit(0) }
 if args.count >= 3, ["pause", "resume"].contains(args[1]) {  // macrest-run pause|resume <plan>: the same switch as the app's
     var config = ConfigStore.load()
-    guard !config.loadFailed, let i = config.plans.firstIndex(where: { $0.id == args[2] }) else {
+    guard !config.loadFailed, let id = config.plan(matching: args[2])?.id,
+          let i = config.plans.firstIndex(where: { $0.id == id }) else {
         FileHandle.standardError.write(Data("no plan \(args[2])\n".utf8)); exit(2)
     }
+    if config.plans[i].enabled != (args[1] == "resume") { config.plans[i].scheduleStart = Date() }
     config.plans[i].enabled = args[1] == "resume"
     ConfigStore.save(config)
-    print("\(args[2]): scheduled runs \(args[1] == "resume" ? "on" : "paused")")
+    print("\(config.plans[i].name): scheduled runs \(args[1] == "resume" ? "on" : "paused")")
     exit(0)
 }
 if args.count >= 3, args[1] == "cleanup" {  // the repository's cleanup agent: macrest-run cleanup <repository> [--now]
@@ -117,7 +149,7 @@ if args.count >= 3, args[1] == "preflight" {  // the preamble without restic: ma
     let edited = args[2] == "-" ? ProcessInfo.processInfo.environment["MACREST_PLAN_JSON"]
         .flatMap { try? JSONDecoder().decode(Plan.self, from: Data($0.utf8)) } : nil
     if args[2] == "-" && edited == nil { print("Invalid: no plan given"); exit(2) }
-    let id = edited?.id ?? args[2]
+    let id = edited?.id ?? planID(args[2])
     Task { @MainActor in
         exit(await BackupRunner.preflight(planID: id, edited: edited) { print($0); fflush(stdout) })
     }
@@ -127,7 +159,7 @@ guard args.count >= 3, args[1] == "run" else {
     FileHandle.standardError.write(Data("usage: macrest-run run|preflight <plan>\n".utf8))
     exit(64)
 }
-let planID = args[2]
+let runPlan = planID(args[2])
 
 @MainActor
 final class RunnerDelegate: NSObject, NSApplicationDelegate {
@@ -137,12 +169,7 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
 
     init(planID: String) {
         let i = args.firstIndex(of: "--intent").map { args.index(after: $0) }
-        runner = BackupRunner(planID: planID, intentID: i.flatMap { $0 < args.count ? Int64(args[$0]) : nil })
-        runner.presenterRunning = {
-            NSRunningApplication.runningApplications(withBundleIdentifier: Identity.bundleID).contains {
-                $0.processIdentifier != getpid() && $0.executableURL?.lastPathComponent == "macrest"
-            }
-        }
+        runner = BackupRunner(planID: planID, intentID: i.flatMap { $0 < args.count ? Int64(args[$0]) : nil }, manual: args.contains("--manual"))
     }
 
     func stop() {
@@ -160,11 +187,11 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [self] in
             let rec = await runner.run(
                 onStart: { [weak self] r in
-                    self?.toast.begin(title: "Backing up “\(r.title)”") { [weak self] in self?.stop() }
+                    self?.toast.begin(title: "Backup · “\(r.title)”") { [weak self] in self?.stop() }
                 },
                 onProgress: { [weak self] p in self?.toast.update(p) })
             guard let rec = rec else {  // already running, or halted and still unavailable: this tick is skipped
-                let why = runner.quietSkip ?? "\(planID) is still running"
+                let why = runner.quietSkip ?? "\(ConfigStore.load().plan(matching: runPlan)?.name ?? runPlan) is still running"
                 FileHandle.standardError.write(Data("\(Date()): skipped, \(why)\n".utf8))
                 NSApp.terminate(nil)
                 return
@@ -178,7 +205,7 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
         let firstLine = rec.message.split(separator: "\n").first.map(String.init) ?? rec.message
         switch rec.status {
         case .success:
-            let (summary, warnings) = RunMessage.split(rec.message)
+            let (summary, warnings) = rec.parts
             toast.finish(success: warnings.isEmpty, title: warnings.isEmpty ? "Backup complete" : "Backed up, with a heads-up",
                          detail: "“\(rec.title)” · " + summary + (warnings.isEmpty ? "" : "\n" + warnings.joined(separator: " · ")))
             if runner.transition == .resumed {
@@ -193,10 +220,10 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
             if runner.transition == .halted {
                 Notifier.post("Backups halted: \(rec.title)",
                               "\(HaltPolicy.threshold) runs in a row failed or couldn’t start (\(firstLine)). macrest keeps checking and resumes on its own.")
-            } else if firstLine.hasPrefix("macrest-run needs access to") || firstLine.hasPrefix(Privacy.fullDiskAccessHint) {
+            } else if rec.accessIssue != nil {
                 // Once per cause: a scheduled run never prompts; it says what to grant, and doesn't repeat itself.
                 let previous = History.load().filter { $0.planID == rec.planID && $0.id != rec.id }.first
-                if previous?.message != rec.message {
+                if previous?.accessIssue != rec.accessIssue {
                     let what = firstLine.components(separatedBy: ". ").first ?? firstLine
                     Notifier.post("“\(rec.title)” couldn’t start", what.replacingOccurrences(of: "macrest-run needs", with: "It needs") + ". Open macrest and press Test to grant it.",
                                   planID: rec.planID)
@@ -218,7 +245,7 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
 }
 
 MainActor.assumeIsolated {
-    let delegate = RunnerDelegate(planID: planID)
+    let delegate = RunnerDelegate(planID: runPlan)
     let app = NSApplication.shared
     app.delegate = delegate
     app.setActivationPolicy(.accessory)

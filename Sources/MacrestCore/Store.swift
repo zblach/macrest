@@ -40,27 +40,69 @@ func writePrivate(_ data: Data, to url: URL) throws {
 }
 
 public enum ConfigStore {
+    public static let changed = Notification.Name(Identity.bundleID + ".config-changed")
+    /// Missing file: an empty config (a new install). Unreadable or invalid file: `loadFailed`, and the file is left
+    /// untouched for the person to fix. Loading never changes anything on disk: every process (app, runner, CLI) loads.
     public static func load() -> Config {
-        guard let d = try? Data(contentsOf: AppPaths.config) else { return Config() }
-        if let c = try? JSONDecoder().decode(Config.self, from: d) { return c }
-        // Unreadable config: keep it for inspection instead of overwriting it on the next save, and say so, so
-        // nothing treats "unreadable" as "no plans" (that would remove every LaunchAgent).
-        let bak = AppPaths.config.appendingPathExtension("bak")
-        try? FileManager.default.removeItem(at: bak)
-        try? FileManager.default.moveItem(at: AppPaths.config, to: bak)
+        let d: Data
+        do { d = try Data(contentsOf: AppPaths.config) } catch {
+            if (error as NSError).code == NSFileReadNoSuchFileError { return Config() }
+            return failed("cannot read it (\(error.localizedDescription))")
+        }
+        do { return try JSONDecoder().decode(Config.self, from: d) } catch {
+            return failed(describe(error))
+        }
+    }
+
+    private static func failed(_ why: String) -> Config {
         var c = Config()
         c.loadFailed = true
+        c.loadError = why
         return c
     }
+
+    /// A decoding error as a person can act on it: what and where.
+    static func describe(_ error: Error) -> String {
+        func path(_ c: DecodingError.Context) -> String {
+            let p = c.codingPath.map { $0.intValue.map { "[\($0)]" } ?? "." + $0.stringValue }.joined()
+            return p.isEmpty ? "" : " at \(p.hasPrefix(".") ? String(p.dropFirst()) : p)"
+        }
+        switch error as? DecodingError {
+        case .dataCorrupted(let c): return "not valid JSON\(path(c)): \(c.debugDescription)"
+        case .keyNotFound(let k, let c): return "missing “\(k.stringValue)”\(path(c))"
+        case .typeMismatch(_, let c), .valueNotFound(_, let c): return "wrong value\(path(c)): \(c.debugDescription)"
+        default: return error.localizedDescription
+        }
+    }
+
     public static func save(_ c: Config) {
         guard !c.loadFailed else { return }  // never overwrite with the empty stand-in for an unreadable file
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let d = try? e.encode(c) { try? writePrivate(d, to: AppPaths.config) }
+        if let d = try? e.encode(c), (try? writePrivate(d, to: AppPaths.config)) != nil {
+            DistributedNotificationCenter.default().postNotificationName(changed, object: nil, userInfo: nil, deliverImmediately: true)
+        }
     }
 }
 
 /// Values the user typed into macrest (`SecretSource.stored`) live in the login Keychain, not in config.json.
-/// Account is "<repo key>/password" or "<repo key>/env/<KEY>", so plans sharing a repository share its secrets.
+/// Account is "<repository id>/password" or "<repository id>/env/<KEY>" (a value typed into an earlier build sits under
+/// the location's key until it is first read), so plans sharing a repository share its secrets.
+/// The runner's side of an unreadable config: say so once per version of the file (a tick runs every minute), then bail.
+public enum ConfigAlert {
+    public static let exitCode: Int32 = 78  // EX_CONFIG
+
+    public static func raise(_ config: Config) {
+        let why = config.loadError ?? "unknown error"
+        FileHandle.standardError.write(Data("config.json can't be read: \(why). Nothing runs until it is fixed.\n".utf8))
+        let attrs = try? FileManager.default.attributesOfItem(atPath: AppPaths.config.path)
+        let stamp = "\((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)/\(attrs?[.size] ?? 0)"
+        let marker = AppPaths.runDir.appendingPathComponent("config-alert")
+        guard (try? String(contentsOf: marker, encoding: .utf8)) != stamp else { return }
+        try? stamp.write(to: marker, atomically: true, encoding: .utf8)
+        Notifier.post("macrest can't read its settings", "config.json: \(why). No backups run until it is fixed.")
+    }
+}
+
 public enum Keychain {
     static let service = Identity.bundleID + ".repo"
 
@@ -125,8 +167,10 @@ public enum Keychain {
 
     /// Removes every stored slot a repo can own.
     public static func deleteSlots(of repo: Repo) {
-        deleteValue(account: repo.key + "/password")
-        for k in repo.env.keys { deleteValue(account: repo.key + "/env/" + k) }
+        for s in repo.slotKeys {
+            deleteValue(account: s + "/password")
+            for k in repo.env.keys { deleteValue(account: s + "/env/" + k) }
+        }
     }
 }
 

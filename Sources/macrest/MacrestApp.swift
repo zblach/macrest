@@ -34,8 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Notifier.registerPromptCategory()
         promptObserver = DistributedNotificationCenter.default().addObserver(
             forName: PreStartPrompt.question, object: nil, queue: .main) { n in
-            guard let plan = n.userInfo?["plan"] as? String, let token = n.userInfo?["token"] as? String else { return }
-            Notifier.postPrompt(planID: plan, token: token, minutes: n.userInfo?["minutes"] as? Int ?? 5)
+            guard let plan = n.userInfo?["name"] as? String, let token = n.userInfo?["token"] as? String else { return }
+            Notifier.postPrompt(plan: plan, token: token, minutes: n.userInfo?["minutes"] as? Int ?? 5)
         }
     }
 
@@ -53,9 +53,12 @@ struct MacrestApp: App {
     @StateObject private var app = AppState()
 
     private var menuSymbol: String {
-        if !app.live.isEmpty || !app.run.isIdle { return "arrow.triangle.2.circlepath" }
+        if let run = app.live.values.sorted(by: { $0.planID < $1.planID }).first {
+            return run.stage == .transfer ? "arrow.up.circle" : run.stage.symbol
+        }
+        if !app.cleaning.isEmpty || !app.operations.isEmpty { return "gearshape" }
         // Only "needs you" (red) changes the glyph; heads-ups stay in the menu.
-        let needsYou = app.config.plans.contains { $0.enabled && app.health(of: $0).tone == .needsYou }
+        let needsYou = app.config.plans.contains { app.state($0).tone == .needsYou }
         return needsYou ? "externaldrive.badge.exclamationmark" : "externaldrive.badge.timemachine"
     }
 
@@ -99,37 +102,38 @@ struct MenuContent: View {
             })
     }
 
+    private func name(_ id: String) -> String { app.config.plans.first { $0.id == id }?.displayTitle ?? "Deleted backup" }
     private var liveRuns: [RunStatus] { app.live.values.sorted { $0.planID < $1.planID } }
 
     var body: some View {
-        if liveRuns.isEmpty && app.run.isIdle {
+        ForEach(app.config.repositories.filter { app.cleaning.contains($0.key) }, id: \.ref) { repo in
+            Text("Cleaning up \(repo.displayName)…")
+        }
+        if app.cleaning.isEmpty && liveRuns.isEmpty && app.operations.isEmpty {
             Text(app.lastRunSummary)
         }
         ForEach(liveRuns, id: \.planID) { s in
             if s.stopping {
-                Text("Stopping “\(s.planID)”…")
+                Text("Stopping “\(name(s.planID))”…")
             } else {
-                if let p = s.progress, p.totalBytes > 0 {
-                    Text("Backing up “\(s.planID)” — " + (ProgressText.fraction(p).map { "\(Int($0 * 100))%" } ?? (p.phase ?? "working")))
-                } else {
-                    Text("Backing up “\(s.planID)”…")
-                }
-                Button("Stop Backup “\(s.planID)”") { app.stop(planID: s.planID) }
+                Label("\(name(s.planID)) · \(s.operation.replacingOccurrences(of: "\n", with: " · "))", systemImage: s.stage.symbol)
+                Button("Stop Backup “\(name(s.planID))”") { app.stop(planID: s.planID) }
             }
         }
-        if let a = app.run.active {
-            Text("\(a.record.kind.rawValue.capitalized) “\(a.record.title)”\(app.run.isStopping ? " — stopping…" : "…")")
-            if !app.run.isStopping { Button("Stop") { app.cancelCurrent() } }
+        ForEach(app.operations) { operation in
+            Text("\(operation.kind.rawValue.capitalized) “\(operation.title)”…")
+            Button("Stop") { RepositoryOperation.cancel(operation.id) }
         }
         ForEach(app.failedPlans) { p in
-            Text("⚠︎ “\(p.id)”: last backup failed")
+            Text("⚠︎ “\(p.displayTitle)” · \(app.state(p).text)")
         }
         ForEach(app.overduePlans) { p in
-            Text("⚠︎ “\(p.id)”: no recent snapshot")
+            Text("⚠︎ “\(p.displayTitle)”: no recent snapshot")
         }
         Divider()
         ForEach(app.config.plans) { p in
-            Button("Back Up “\(p.id)” Now") { app.backupNow(p) }.disabled(app.isBackingUp(p))
+            if let waiting = app.waiting(p) { Text(waiting) }
+            Button("Back Up “\(p.displayTitle)” Now") { app.backupNow(p) }.disabled(!app.state(p).canStart)
         }
         Divider()
         Button("Open macrest") {

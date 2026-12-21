@@ -6,6 +6,7 @@ import MacrestCore
 final class ToastModel: ObservableObject {
     enum Phase { case running, success, failure }
     @Published var phase: Phase = .running
+    @Published var stage: BackupStage = .prepare
     @Published var title = ""
     @Published var detail = ""
     @Published var fraction: Double?
@@ -35,7 +36,9 @@ struct ToastView: View {
                 .resizable()
                 .frame(width: 50, height: 50)
                 .overlay(alignment: .bottomTrailing) {
-                    if let b = badge {
+                    if model.phase == .running {
+                        StageIcon(model.stage, size: 22).padding(3).background(.regularMaterial, in: Circle()).offset(x: 6, y: 6)
+                    } else if let b = badge {
                         Image(systemName: b.symbol)
                             .font(.system(size: 18))
                             .symbolRenderingMode(.palette)
@@ -60,7 +63,8 @@ struct ToastView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                    .truncationMode(.middle)
+                    .minimumScaleFactor(0.9)
+                    .truncationMode(.tail)
             }
             // Fixed-width panel: without this the content is centred and the slack splits into gaps on both sides.
             Spacer(minLength: 0)
@@ -104,9 +108,9 @@ final class ToastController {
     func update(_ p: BackupProgress) {
         guard model.phase == .running else { return }
         // What restic is doing, not just a number (DECISIONS 30): no bar while it scans, never a bar going backwards.
+        model.stage = p.stage
         model.fraction = ProgressText.fraction(p)
-        let activity = ProgressText.activity(p)
-        model.detail = ProgressText.headline(p) + (activity.isEmpty ? "" : "\n" + activity)
+        model.detail = ProgressText.toast(p)
     }
 
     func finish(success: Bool, title: String, detail: String) {
@@ -205,9 +209,4 @@ final class ToastController {
     }
 
     static func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
-    static func remaining(_ s: Double) -> String {
-        if s < 60 { return "less than a minute left" }
-        if s < 3600 { return "about \(Int((s / 60).rounded())) min left" }
-        return String(format: "about %.1f hr left", s / 3600)
-    }
 }
