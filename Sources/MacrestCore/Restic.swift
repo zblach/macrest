@@ -72,6 +72,9 @@ public enum ResticDate {
 }
 
 public struct Snapshot: Decodable, Identifiable, Hashable {
+    /// Multiple snapshots may reference exactly the same immutable file tree.
+    public let tree: String?
+    public var contentsID: String { tree ?? id }
     public let id: String
     public let shortId: String
     public let time: Date
@@ -81,7 +84,7 @@ public struct Snapshot: Decodable, Identifiable, Hashable {
     public let tags: [String]?
 }
 
-public struct Node: Decodable, Identifiable, Hashable {
+public struct Node: Codable, Identifiable, Hashable {
     public let name: String
     public let type: String
     public let path: String
@@ -97,7 +100,11 @@ public struct Node: Decodable, Identifiable, Hashable {
         type = try c.decode(String.self, forKey: .type)
         path = try c.decode(String.self, forKey: .path)
         size = try? c.decode(Int64.self, forKey: .size)
-        mtime = (try? c.decode(String.self, forKey: .mtime)).flatMap(ResticDate.parse)
+        if let date = try? c.decode(Double.self, forKey: .mtime) {
+            mtime = Date(timeIntervalSinceReferenceDate: date)
+        } else {
+            mtime = (try? c.decode(String.self, forKey: .mtime)).flatMap(ResticDate.parse)
+        }
     }
 }
 
@@ -392,7 +399,7 @@ public struct Restic {
     /// restic accepts multiple directory filters in one invocation. Decode each line as it arrives
     /// so read-ahead never buffers a second, unbounded copy of the tree as JSON.
     func listFolders(snapshot: String, paths: [String], recursive: Bool, repo: Repo,
-                     stored: StoredSecrets? = nil, job: ResticJob?, ahead: Bool = false) async throws -> [String: [Node]] {
+                     stored: StoredSecrets? = nil, job: ResticJob?, ahead: Bool = false, limit: Int = 100_000) async throws -> [String: [Node]] {
         guard !paths.isEmpty else { return [:] }
         let decoder = JSONDecoder()
         let roots = Set(paths)
@@ -404,12 +411,13 @@ public struct Restic {
         let status = try await run(args, repo: repo, stored: stored, job: job, onStdout: { line in
             guard !failed, job?.cancelled != true else { return }
             guard let node = try? decoder.decode(Node.self, from: Data(line.utf8)) else {
-                if count == 0 && line.contains("\"hostname\"") { return } // snapshot header
+                if count == 0, let header = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                   (header["message_type"] ?? header["struct_type"]) as? String == "snapshot" { return }
                 failed = true
                 return
             }
             count += 1
-            if ahead && count > 100_000 { job?.cancel(); return }
+            if ahead && count > limit { job?.cancel(); return }
             let parent = (node.path as NSString).deletingLastPathComponent
             if roots.contains(node.path) && !node.isDir {
                 result[node.path] = [node] // a single file can itself be a backup source
@@ -418,6 +426,9 @@ public struct Restic {
                 if recursive && node.isDir && result[node.path] == nil { result[node.path] = [] }
             }
         })
+        if ahead && count > limit {
+            throw ResticError(message: "This tree exceeds the 100,000 item limit. Choose a smaller folder.")
+        }
         if job?.cancelled == true { throw CancellationError() }
         guard status.status == 0 else { throw Self.fail(status, "ls") }
         guard !failed else { throw ResticError(message: "Couldn’t read the complete snapshot listing.") }

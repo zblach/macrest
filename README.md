@@ -8,7 +8,7 @@ Backups run in the background even when the app is closed.
   <img alt="macrest's main window: backups and repositories in the sidebar, one backup's status and details" src="docs/images/macrest-light.png" width="720">
 </picture>
 
-> **0.1.0-rc1** is a release candidate. Keep your existing backup running while you try macrest.
+> **0.1.0** · Keep your existing backup running until you’ve verified a restore with macrest.
 
 ## Install
 
@@ -37,5 +37,12 @@ The demo uses temporary storage. Restores write real files to the folder you cho
    When the counts look right, click **Back Up Now**.
 5. Open **Snapshots**, select a snapshot and a file, then **Restore** to a separate folder.
    Check the copy before switching to a schedule under **Edit**.
+
+## What changed?
+
+In a backup’s **Snapshots** tab, select a snapshot from this Mac, then one file or folder.
+**Compare** shows changes since that snapshot. Folders use names, sizes and dates.
+For a text file, macrest downloads the saved version and shows changed lines.
+Browsing loads folders on demand. To load ahead, edit the destination’s **Advanced Options**.
 
 [CLI](docs/CLI.md) · [Build and release](docs/BUILDING.md) · [How backups work](docs/LIFECYCLE.md) · [Design decisions](docs/DECISIONS.md) · [BSD 2-Clause](LICENSE)

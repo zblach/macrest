@@ -241,7 +241,7 @@ public struct Scrubber: Sendable {
         return String(decoding: out, as: UTF8.self)
     }
 
-    /// Userinfo in URLs (`rest:https://user:pass@host`, `s3:https://KEY:SECRET@…`) and `NAME=value` for credential
+    /// Userinfo in URLs (`rest:https://user:pass@host`, `s3:https://KEY:SECRET@…`) and `NAME=value` for credential // betterleaks:allow
     /// variables.
     public static func scrubPatterns(_ text: String) -> String {
         var t = text

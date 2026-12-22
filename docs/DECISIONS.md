@@ -370,7 +370,17 @@ macOS privacy (TCC) prompts must never appear in the middle of a transfer.
   repository or a plan, Initialize, a demo-mode run) it does so with responsibility disclaimed (posix_spawn +
   `responsibility_spawnattrs_setdisclaim`), so prompts name macrest-run and grants attach to it: the same signed binary
   launchd starts for scheduled runs. The repository test and initialize run inside macrest-run (`test-repo`,
-  `init-repo`), so the app itself touches no backup destination, volume or source.
+  `init-repo`). Backup operations and snapshot browsing never need the app to open a live source.
+- **Compare** asks macrest-run to read the selected live item under a saved source. The runner checks
+  the calling app, its signature, the saved plan and privacy grants before comparing. A missing or inaccessible
+  folder is unavailable. Folder deltas compare names, sizes and modification dates, including excluded
+  items, and group added or removed directories. File comparison loads a single saved file with
+  `restic dump` (up to 2 MiB). Binary files and large text diffs get a summary.
+- The browser caches saved directory listings and compared files in memory by immutable tree ID and path
+  for the app session. Live data is read again on each comparison. On-demand browsing is the default.
+  The destination can opt into batched one-level or recursive read-ahead. Concurrent requests share downloads.
+  A comparison allows up to 100,000 entries per side across cached folders and all requests.
+  Incomplete listings are discarded.
 - **Preflight checks Full Disk Access before touching sources.** If a source is in, or contains, a guarded folder
   (Desktop, Documents, Downloads, Library incl. iCloud Drive, Pictures, Movies, Music, /Volumes) and macrest-run lacks
   Full Disk Access (the system's TCC database isn't readable), the run couldn't start with "macrest-run needs Full Disk

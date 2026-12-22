@@ -8,13 +8,15 @@ import MacrestCore
 // Time Machine-style toast, runs restic through BackupRunner, records the result, then exits.
 
 let args = CommandLine.arguments
-if args.count == 4, args[1] == "compare-folder" {
-    History.readOnly = true
-    do {
-        let files = try CurrentFile.list(planID: args[2], path: args[3])
-        FileHandle.standardOutput.write(try JSONEncoder().encode(files))
-        exit(0)
-    } catch { exit(1) }
+if args.count == 2, args[1] == "compare-selection" {
+    Task {
+        do { try await runComparison(); exit(0) }
+        catch {
+            print(error is CocoaError ? "Current item missing or inaccessible. Check source access with Test." : error.localizedDescription)
+            exit(1)
+        }
+    }
+    dispatchMain()
 }
 // Check under the same responsibility as the actual backup. Never open a source or resolve secrets here.
 if args.count == 2, args[1] == "privacy-check" {

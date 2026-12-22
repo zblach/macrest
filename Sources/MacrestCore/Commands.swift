@@ -19,7 +19,7 @@ public struct Commands: Sendable {
 
     public var hasRunner: Bool { FileManager.default.isExecutableFile(atPath: runner) }
 
-    private var env: [String: String] {
+    var env: [String: String] {
         var e = ProcessInfo.processInfo.environment
         if let h = home { e["MACREST_HOME"] = h }
         return e
@@ -93,7 +93,7 @@ public struct Commands: Sendable {
         await withTaskCancellationHandler {
             await PipeLines.read(sp.stdout) { stream.yield($0) }
         } onCancel: {
-            if args.last == "--dry-run" || args.first == "compare-folder", !sp.hasExited { sp.stop() }
+            if args.last == "--dry-run", !sp.hasExited { sp.stop() }
         }
         stream.finish()
         await delivered
@@ -295,19 +295,27 @@ public struct Commands: Sendable {
         } onCancel: { job.cancel() }
     }
 
-    public func currentFiles(planID: String, path: String) async throws -> [CurrentFile] {
-        var json = ""
-        let code = try await runRunner(["compare-folder", planID, path], env: [:]) { json = $0 }
-        guard code == 0 else { throw CocoaError(.fileReadUnknown) }
-        return try JSONDecoder().decode([CurrentFile].self, from: Data(json.utf8))
+    public func snapshotFile(_ repo: Repo, snapshot: String, node: Node) async throws -> Data {
+        guard node.type == "file", let size = node.size, size <= CurrentFile.limit else {
+            throw ResticError(message: "File comparison is available for regular files up to 2 MB.")
+        }
+        let environment = try ResticBroker.request(repo: repo, stored: nil, base: env)
+        let result = try await Task.detached {
+            try SpawnedProcess.capture(runner, ["restic", "dump", snapshot, node.path],
+                                       env: environment, timeout: 90, limit: CurrentFile.limit + 1)
+        }.value
+        guard result.status == 0, result.stdout.count == size else {
+            throw ResticError(message: "Couldn’t load the selected file from this snapshot.")
+        }
+        return result.stdout
     }
 
-    public func readAhead(_ repo: Repo, snapshot: String, paths: [String], resticPath: String?) async throws -> [String: [Node]] {
+    public func readAhead(_ repo: Repo, snapshot: String, paths: [String], resticPath: String?, limit: Int = 100_000) async throws -> [String: [Node]] {
         guard let mode = repo.browseAhead, !paths.isEmpty else { return [:] }
         let job = ResticJob()
         return try await withTaskCancellationHandler {
             try await restic(resticPath).listFolders(snapshot: snapshot, paths: paths, recursive: mode == .tree,
-                                                     repo: repo, job: job, ahead: true)
+                                                     repo: repo, job: job, ahead: true, limit: limit)
         } onCancel: { job.cancel() }
     }
     public func start(_ operation: RepositoryOperation, at repo: Repo) throws {

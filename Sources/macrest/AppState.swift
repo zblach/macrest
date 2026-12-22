@@ -50,6 +50,7 @@ final class AppState: ObservableObject {
 
     /// Everything the app asks for goes through here (DECISIONS 35).
     let commands = Commands.bundled()
+    let snapshotFolders = SnapshotFolders()
     private var watchers: [AnyObject] = []
     private let workers = WorkerObserver()
     private var historyObserver: HistoryObserver?

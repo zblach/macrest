@@ -801,7 +801,7 @@ struct RepositoryEditor: View {
             TextField("User", text: $location.user, prompt: Text("optional"))
             TextField("Path", text: $location.path, prompt: Text("/tank/restic"))
         case .rest:
-            TextField("URL", text: $location.url, prompt: Text("https://user:pass@host:8000/repo"))
+            TextField("URL", text: $location.url, prompt: Text("https://user:pass@host:8000/repo")) // betterleaks:allow
         case .s3:
             TextField("Endpoint", text: $location.host, prompt: Text("s3.amazonaws.com"))
             TextField("Bucket", text: $location.bucket)
@@ -819,7 +819,7 @@ struct RepositoryEditor: View {
 
     @ViewBuilder private var options: some View {
         VStack(alignment: .leading, spacing: 12) {
-            labelled("Snapshot browsing", "Loading ahead reads folder metadata in the background. Large trees can increase transfer costs. File contents stay in the destination until restore.") {
+            labelled("Snapshot browsing", "Loading ahead reads folder metadata in the background. Large trees can increase transfer costs. Comparing a file or restoring it downloads its contents.") {
                 Picker("Load ahead", selection: $repo.browseAhead) {
                     Text("On demand").tag(Repo.BrowseAhead?.none)
                     Text("One level ahead").tag(Repo.BrowseAhead?.some(.level))

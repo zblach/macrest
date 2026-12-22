@@ -426,7 +426,7 @@ let presetBack = try? JSONDecoder().decode(Plan.self, from: JSONEncoder().encode
 check(presetBack?.excludePreset == ExcludePreset.macOSHome && presetBack?.presetDisabled == ["$HOME/.cache"], "preset and its toggles survive save and load")
 check((try? JSONDecoder().decode(Plan.self, from: Data(#"{"id":"old","paths":["/a"]}"#.utf8)))?.excludePreset == nil, "older plans: no preset")
 // the scrubber on its own
-let scr = Scrubber([(name: "RESTIC_PASSWORD", value: "p@ss word/1"), (name: "RESTIC_COMPRESSION", value: "auto"), (name: "B2_ACCOUNT_KEY", value: "K005abcdEFGH")])
+let scr = Scrubber([(name: "RESTIC_PASSWORD", value: "p@ss word/1"), (name: "RESTIC_COMPRESSION", value: "auto"), (name: "B2_ACCOUNT_KEY", value: "K005abcdEFGH")]) // betterleaks:allow
 check(scr.scrub("pw p@ss word/1, url p%40ss%20word%2F1, json \"p@ss word\\/1\" key K005abcdEFGH mode auto")
       == "pw «redacted:RESTIC_PASSWORD», url «redacted:RESTIC_PASSWORD», json \"«redacted:RESTIC_PASSWORD»\" key «redacted:B2_ACCOUNT_KEY» mode auto",
       "raw, URL-encoded and JSON-escaped forms are redacted; short non-credentials are left alone")
@@ -695,7 +695,7 @@ rule.begin(9); rule.finish(9, error: "offline"); check(rule.saveNeedsConfirmatio
 check((try? ResticEnv.make(repo: Repo(uri: "/r", password: .keychain(service: "macrest-selfcheck-absent", account: "a")), base: [:])) == nil,
       "missing Keychain item fails while resolving, not inside restic")
 if let e = try? ResticEnv.make(repo: Repo(uri: "/r", password: .stored, env: ["A": .stored, "B": .command("echo bee"), "C": .file(secretFile)]),
-                               base: [:], stored: StoredSecrets(password: "typed", env: ["A": "ay"])) {
+                               base: [:], stored: StoredSecrets(password: "typed", env: ["A": "ay"])) { // betterleaks:allow
     check(e["RESTIC_PASSWORD"] == "typed" && e["A"] == "ay" && e["B"] == "bee" && e["C"] == "filepw", "stored overrides + env sources resolve")
 } else { check(false, "stored env") }
 check((try? ResticEnv.make(repo: Repo(uri: "/no-such-repo-\(UUID().uuidString)", password: .stored), base: [:])) == nil,
@@ -828,7 +828,7 @@ func endToEnd() async {
         exit 0 ;;
       version) echo "restic 0.99.1 compiled with go1.99 on darwin/arm64"; exit 0 ;;
       backup)
-        case "$*" in *plan:leaky*) echo "$(cat "$RESTIC_PASSWORD_FILE") $AWS_SECRET_ACCESS_KEY rest:https://alex:userinfo-SECRET-7731@nas/" >&2; exit 3 ;; esac
+        case "$*" in *plan:leaky*) echo "$(cat "$RESTIC_PASSWORD_FILE") $AWS_SECRET_ACCESS_KEY rest:https://alex:userinfo-SECRET-7731@nas/" >&2; exit 3 ;; esac # betterleaks:allow
         case "$*" in *plan:share*) echo "backup" >> "$MACREST_HOME/share-marks.txt" ;; esac
         case "$*" in *plan:shareslow*) sleep 1 ;; esac
         case "$*" in *plan:stoptree*) sleep 32.5 & sleep 32.6 ;; esac
@@ -943,7 +943,7 @@ func endToEnd() async {
     check(prepared?.env["RESTIC_PASSWORD"] == "hunter2" && prepared?.env["B2_ACCOUNT_KEY"] == "k"
           && prepared?.env.keys.contains { $0.hasPrefix("MACREST_REPO") || $0 == "MACREST_STORED_JSON" } == false,
           "broker resolves secrets in the runner and drops the request keys")
-    let typed = try! ResticBroker.request(repo: Repo(uri: "/r", password: .stored), stored: StoredSecrets(password: "typed"), base: [:])
+    let typed = try! ResticBroker.request(repo: Repo(uri: "/r", password: .stored), stored: StoredSecrets(password: "typed"), base: [:]) // betterleaks:allow
     check((try? ResticBroker.prepare(args: [], environment: typed))?.env["RESTIC_PASSWORD"] == "typed", "values typed in the editor reach restic via the broker")
     check((try? ResticBroker.prepare(args: ["-o", "sftp.command=x"], environment: req)) == nil
           && (try? ResticBroker.prepare(args: ["--password-command=cat"], environment: req)) == nil,

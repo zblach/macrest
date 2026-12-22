@@ -391,7 +391,6 @@ struct SnapshotsView: View {
     let plan: Plan
     /// A repository's own page: every snapshot, no "this backup" filter.
     var wholeRepository = false
-    @State private var folders = SnapshotFolders()
     @State private var snapshots: [Snapshot] = []
     @State private var refresh = 0
     private struct Listing: Equatable {
@@ -449,7 +448,7 @@ struct SnapshotsView: View {
             }
 
             if let s = shown.first(where: { $0.id == selected }) {
-                SnapshotBrowser(plan: plan, snapshot: s, folders: folders,
+                SnapshotBrowser(plan: plan, snapshot: s, folders: app.snapshotFolders,
                                 local: !wholeRepository && FreshnessCheck.matches(plan, s, hosts: app.identity.all)).id(s.id)
             } else {
                 // Let the pane expand independently of the prompt's intrinsic width.
@@ -466,7 +465,6 @@ struct SnapshotsView: View {
     private func load() async {
         loading = false
         selected = nil
-        folders = SnapshotFolders()
         snapshots = []
         guard !plan.repo.hasHooks else { error = Repo.reviewMessage; return }
         guard !listing.busy else { error = nil; return }
@@ -559,27 +557,6 @@ struct RepositoryView: View {
     }
 }
 
-/// Immutable snapshot contents, scoped to one listing. Refresh drops the entire cache.
-private final class SnapshotFolders {
-    private final class Folder {
-        let nodes: [Node]
-        init(_ nodes: [Node]) { self.nodes = nodes }
-    }
-    private let cache = NSCache<NSString, Folder>()
-    init() {
-        cache.totalCostLimit = 100_000
-    }
-
-    subscript(snapshot: String, path: String) -> [Node]? {
-        get { cache.object(forKey: (snapshot + ":" + path) as NSString)?.nodes }
-        set {
-            if let nodes = newValue {
-                cache.setObject(Folder(nodes), forKey: (snapshot + ":" + path) as NSString, cost: max(nodes.count, 1))
-            }
-        }
-    }
-}
-
 private struct SnapshotBrowser: View {
     @EnvironmentObject var app: AppState
     let plan: Plan
@@ -587,12 +564,11 @@ private struct SnapshotBrowser: View {
     let folders: SnapshotFolders
     let local: Bool
     @State private var path: String
-    @State private var rows: [BrowserEntry] = []
+    @State private var rows: [Node] = []
     @State private var selection = Set<String>()
     @State private var error: String?
     @State private var loading = true
     @State private var comparing = false
-    @State private var compared = false
     @State private var ahead: [String] = []
 
     init(plan: Plan, snapshot: Snapshot, folders: SnapshotFolders, local: Bool) {
@@ -604,17 +580,16 @@ private struct SnapshotBrowser: View {
         _path = State(initialValue: source.hasPrefix("/") ? ParentSelection.normalize(source) : "/")
     }
 
-    private var canCompare: Bool {
-        local && CurrentFile.source(for: path, in: plan.paths) != nil &&
-            CurrentFile.source(for: path, in: snapshot.paths) != nil
-    }
-
-    private var canRestore: Bool {
-        !loading && (error == nil || !rows.isEmpty) &&
-            (selection.isEmpty || rows.filter { selection.contains($0.id) && $0.saved != nil }.count == selection.count)
+    private var selectedItem: Node? {
+        guard local, selection.count == 1, let item = rows.first(where: { selection.contains($0.id) }),
+              item.isDir || item.type == "file",
+              CurrentFile.source(for: item.path, in: plan.paths) != nil,
+              CurrentFile.source(for: item.path, in: snapshot.paths) != nil else { return nil }
+        return item
     }
 
     private func navigate(_ folder: String) {
+        comparing = false
         selection = []
         if plan.repo.browseAhead == .level { ahead = [] }
         loading = true
@@ -631,105 +606,78 @@ private struct SnapshotBrowser: View {
                 Text(path).font(.callout.monospaced()).lineLimit(1).truncationMode(.head).help(path)
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
-                if canCompare {
-                    Toggle("Compare with Mac", isOn: $comparing).toggleStyle(.button)
-                        .help("Compare names, sizes and modification dates in this folder, including excluded files. File contents are not read.")
+                if let item = selectedItem {
+                    Toggle(comparing ? "Back to Files" : "Compare", isOn: $comparing).toggleStyle(.button)
+                        .help(item.isDir ? "Compare this folder with this Mac by size and date" : "Download this snapshot file and compare it with this Mac")
                 }
-                Button("Restore…", action: restore).disabled(!canRestore)
+                Button("Restore…", action: restore).disabled(loading || error != nil)
             }
             .padding(8)
             if let error {
                 Text(error).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).padding(.horizontal, 8)
             }
             Divider()
-            Group {
-                if compared {
-                    Table(rows, selection: $selection) {
-                        TableColumn("Name") { row in fileName(row) }
-                        TableColumn("Snapshot") { row in
-                            metadata(row.saved?.size, row.saved?.mtime, present: row.saved != nil)
-                        }
-                        TableColumn("This Mac") { row in
-                            metadata(row.current?.size, row.current?.modified, present: row.current != nil)
-                        }
-                        TableColumn("Difference") { row in Text(row.difference).help(row.difference) }
+            if comparing, let item = selectedItem {
+                SelectionDifference(plan: plan, snapshot: snapshot, item: item, cache: folders)
+                    .id(item.id)
+            } else {
+                Table(rows, selection: $selection) {
+                    TableColumn("Name") { row in
+                        Label(row.name, systemImage: row.isDir ? "folder.fill" : "doc")
+                            .lineLimit(1).truncationMode(.middle).help(row.name)
                     }
-                } else {
-                    Table(rows, selection: $selection) {
-                        TableColumn("Name") { row in fileName(row) }
-                        TableColumn("Date Modified") { row in
-                            if let time = row.saved?.mtime { Text(time.formatted(date: .abbreviated, time: .shortened)) }
-                        }
-                        TableColumn("Size") { row in
-                            if let size = row.saved?.size { Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
-                        }
+                    TableColumn("Date Modified") { row in
+                        if let time = row.mtime { Text(time.formatted(date: .abbreviated, time: .shortened)) }
+                    }
+                    TableColumn("Size") { row in
+                        if let size = row.size { Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
                     }
                 }
-            }
-            .contextMenu(forSelectionType: String.self) { _ in } primaryAction: { ids in
-                if ids.count == 1, let folder = rows.first(where: { ids.contains($0.id) })?.saved, folder.isDir {
-                    navigate(folder.path)
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if ids.count == 1, let item = selectedItem, ids.contains(item.id) {
+                        Button("Compare with This Mac") { comparing = true }
+                    }
+                } primaryAction: { ids in
+                    if ids.count == 1, let folder = rows.first(where: { ids.contains($0.id) }), folder.isDir {
+                        navigate(folder.path)
+                    }
                 }
             }
         }
-        .onChange(of: comparing) { selection = [] }
-        .task(id: Request(path: path, comparing: comparing)) { await load() }
+        .task(id: path) { await load() }
         .task(id: ahead) { await prefetch(ahead) }
-    }
-
-    private struct Request: Equatable {
-        let path: String
-        let comparing: Bool
-    }
-
-    private func fileName(_ row: BrowserEntry) -> some View {
-        Label(row.name, systemImage: row.isDirectory ? "folder.fill" : "doc")
-            .lineLimit(1).truncationMode(.middle).help(row.name)
-    }
-
-    private func metadata(_ size: Int64?, _ date: Date?, present: Bool) -> some View {
-        let bytes = size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
-        let time = date?.formatted(date: .numeric, time: .shortened)
-        let label = [bytes, time].compactMap { $0 }.joined(separator: " · ")
-        return Text(present ? label : "—").lineLimit(1).help(label)
     }
 
     private func load() async {
         loading = true
         error = nil
-        compared = false
         rows = []
         defer { if !Task.isCancelled { loading = false } }
         do {
+            let folder = path
             let nodes: [Node]
-            if let cached = folders[snapshot.id, path] {
+            if let cached = folders[snapshot.contentsID, folder] {
                 nodes = cached
             } else {
-                nodes = try await app.ls(plan, snapshot: snapshot.id, path: path)
-                try Task.checkCancellation()
-                folders[snapshot.id, path] = nodes
+                let listing = try await folders.fill(tree: snapshot.contentsID) {
+                    // A batch already in flight may have supplied this folder while we waited.
+                    if let cached = folders[snapshot.contentsID, folder] { return [folder: cached] }
+                    return [folder: try await app.ls(plan, snapshot: snapshot.id, path: folder)]
+                }
+                nodes = listing[folder] ?? []
             }
-            rows = BrowserEntry.rows(nodes, current: nil, path: path)
+            try Task.checkCancellation()
+            rows = nodes
             if let mode = plan.repo.browseAhead, ahead.isEmpty {
                 // Batch one level in a single ls. Limit argv and leave the rest on demand.
                 var missing = [String]()
                 var bytes = 0
-                for node in nodes where node.isDir && folders[snapshot.id, node.path] == nil {
+                for node in nodes where node.isDir && folders[snapshot.contentsID, node.path] == nil {
                     bytes += node.path.utf8.count + 1
                     guard bytes <= 64 * 1024 else { break }
                     missing.append(node.path)
                 }
                 if !missing.isEmpty { ahead = mode == .tree ? [path] : missing }
-            }
-            if comparing && canCompare {
-                do {
-                    let live = try await app.commands.currentFiles(planID: plan.id, path: path)
-                    try Task.checkCancellation()
-                    rows = BrowserEntry.rows(nodes, current: live, path: path)
-                    compared = true
-                } catch {
-                    if !Task.isCancelled { self.error = "Current folder unavailable. Showing the snapshot only." }
-                }
             }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
@@ -739,9 +687,16 @@ private struct SnapshotBrowser: View {
     private func prefetch(_ paths: [String]) async {
         guard !paths.isEmpty else { return }
         // Speculative reads are optional. Never cache partial results or replace a visible error.
-        guard let result = try? await app.commands.readAhead(plan.repo, snapshot: snapshot.id, paths: paths,
-                                                           resticPath: app.config.resticPath), !Task.isCancelled else { return }
-        for (folder, nodes) in result { folders[snapshot.id, folder] = nodes }
+        _ = try? await folders.fill(tree: snapshot.contentsID) {
+            let missing = paths.filter { folders[snapshot.contentsID, $0] == nil }
+            if plan.repo.browseAhead == .tree {
+                guard let root = paths.first, let nodes = folders[snapshot.contentsID, root],
+                      nodes.contains(where: { $0.isDir && folders[snapshot.contentsID, $0.path] == nil }) else { return [:] }
+            } else if missing.isEmpty { return [:] }
+            return try await app.commands.readAhead(plan.repo, snapshot: snapshot.id,
+                                                   paths: plan.repo.browseAhead == .tree ? paths : missing,
+                                                   resticPath: app.config.resticPath)
+        }
     }
 
     private func restore() {
