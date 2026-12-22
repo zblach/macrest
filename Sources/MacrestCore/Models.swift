@@ -71,6 +71,8 @@ public struct Repo: Codable, Equatable, Hashable {
     /// What the user calls it. Defaults to the location.
     public var name: String
     public var volumeID: String?
+    public enum BrowseAhead: String, Codable { case level, tree }
+    public var browseAhead: BrowseAhead?
     public var uri: String         // restic repository string: /path, sftp:..., s3:..., b2:..., rclone:...
     public var flags: [String]     // extra restic global flags, e.g. ["-o", "sftp.args=..."]
     public var password: SecretSource
@@ -88,13 +90,14 @@ public struct Repo: Codable, Equatable, Hashable {
         self.setupCommand = setupCommand; self.setupTimeout = setupTimeout; self.teardownCommand = teardownCommand
     }
 
-    enum CodingKeys: String, CodingKey { case id, legacyKeys, name, uri, volumeID, flags, password, env, setupCommand, setupTimeout, teardownCommand }
+    enum CodingKeys: String, CodingKey { case id, legacyKeys, name, uri, volumeID, browseAhead, flags, password, env, setupCommand, setupTimeout, teardownCommand }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         legacyKeys = try c.decodeIfPresent([String].self, forKey: .legacyKeys) ?? []
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         volumeID = try c.decodeIfPresent(String.self, forKey: .volumeID)
+        browseAhead = try c.decodeIfPresent(BrowseAhead.self, forKey: .browseAhead)
         uri = try c.decodeIfPresent(String.self, forKey: .uri) ?? ""
         flags = try c.decodeIfPresent([String].self, forKey: .flags) ?? []
         password = try c.decodeIfPresent(SecretSource.self, forKey: .password) ?? .stored

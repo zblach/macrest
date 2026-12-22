@@ -502,6 +502,9 @@ struct CoreTests {
         #expect(Protection(plan, inputs).state == .unchecked)
         inputs.observations[plan.id] = SnapshotObservation(planID: plan.id, repoKey: plan.repo.ident, at: now, count: 0, newest: nil)
         #expect(Status.health(plan, inputs) == .overdue(nil))
+        #expect(inputs.state(plan).symbol == "hourglass")
+        #expect(inputs.state(plan).tone == .headsUp)
+        #expect(PlanHealth.overdue(now).symbol == "hourglass")
         inputs.observations[plan.id]?.failedAt = now
         #expect(Protection(plan, inputs).state == .unavailable)
         #expect(Status.freshness(plan, inputs) == nil)

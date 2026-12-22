@@ -834,6 +834,10 @@ func endToEnd() async {
         case "$*" in *plan:stoptree*) sleep 32.5 & sleep 32.6 ;; esac
         env > "$MACREST_HOME/restic-env.txt"
         echo "$@" > "$MACREST_HOME/restic-args.txt"
+        case " $* " in *" --dry-run "*)
+            echo '{"message_type":"summary","files_new":2,"files_changed":1,"files_unmodified":4,"total_bytes_processed":100}'
+            exit 0 ;;
+        esac
         echo '{"message_type":"status","percent_done":0.5,"total_files":2,"files_done":1,"total_bytes":100,"bytes_done":50}'
         echo '{"message_type":"summary","files_new":2,"files_changed":0,"data_added":100,"snapshot_id":"deadbeef"}'
         if [[ -f "$MACREST_HOME/incomplete" ]]; then exit 3; fi
@@ -854,6 +858,14 @@ func endToEnd() async {
     ConfigStore.save(cfg)
 
     setenv("MACREST_TEST_HOST", HostIdentity.current().name, 1)
+    let eventsBeforePreview = History.events(after: 0).count
+    let requestsBeforePreview = History.intentCount(planID: "e2e")
+    var preview = ""
+    let previewCode = await BackupRunner.preview("e2e", job: ResticJob()) { preview = $0 }
+    check(previewCode == 0 && preview.contains("2 new · 1 changed · 4 unchanged"),
+          "preview accepts a dry-run summary without a snapshot ID")
+    check(History.events(after: 0).count == eventsBeforePreview && History.intentCount(planID: "e2e") == requestsBeforePreview &&
+          !FileManager.default.fileExists(atPath: home + "/forgot.txt"), "preview leaves history, requests and retention alone")
     var sawStart = false, sawProgress = false
     let rec = await BackupRunner(planID: "e2e").run(onStart: { _ in sawStart = true }, onProgress: { _ in sawProgress = true })
     check(rec?.status == .success, "runner succeeds with fake restic (got \(String(describing: rec?.status)): \(rec?.message ?? ""))")
@@ -1330,6 +1342,15 @@ check(appView == cliView && readBack.map { o in
 check(appView.plans.count == ConfigStore.load().plans.count && Set(appView.plans.map(\.tone)).isSuperset(of: [.ok, .headsUp, .scheduled]),
       "the demo overview covers every plan, in more than one state")
 check(Status.text(appView).contains("demo-") && Status.text(appView).contains("Repositories"), "status as text lists plans and repositories")
+let localDemo = demoHome + "/local"
+DemoSeed.write(to: localDemo, liveRun: false, localOnly: true)
+let sample = ConfigStore.load()
+check(sample.plans.count == 7 && sample.plans.allSatisfy { plan in
+    plan.excludeFiles.isEmpty && plan.paths.allSatisfy { $0.hasPrefix(localDemo + "/Samples/") || $0 == localDemo + "/Samples" }
+}, "interactive demo sources stay in the temporary folder")
+check(sample.repositories.count == 9 && sample.repositories.allSatisfy {
+    $0.uri.hasPrefix(localDemo + "/repos/") && $0.env.isEmpty && $0.password == .file(localDemo + "/password")
+}, "interactive demo uses only local destinations and a temporary password file")
 setenv("MACREST_HOME", home, 1)
 try? FileManager.default.removeItem(atPath: demoHome)
 

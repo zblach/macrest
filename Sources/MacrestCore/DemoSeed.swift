@@ -11,13 +11,39 @@ import Foundation
 /// Retries are simulated here as consecutive runs whose message starts "Attempt n of m"; the real retry
 /// mechanism is not built yet, so this is a UI fixture, not a spec.
 public enum DemoSeed {
+    // Run before AppState reads config. Never seed an inherited MACREST_HOME.
+    public static func prepareSession() throws {
+        let fm = FileManager.default
+        var template = Array("/tmp/macrest.XXXXXX".utf8CString)
+        guard mkdtemp(&template) != nil else { throw CocoaError(.fileWriteUnknown) }
+        let root = URL(fileURLWithPath: String(cString: template), isDirectory: true)
+        guard setenv("MACREST_HOME", root.path, 1) == 0, AppPaths.support.path == root.path else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        for folder in ["Samples/notes/Recipes", "Samples/media", "Samples/projects", "Samples/pictures", "repos"] {
+            try fm.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try UUID().uuidString.write(to: root.appendingPathComponent("password"), atomically: true, encoding: .utf8)
+        try "Flour, water, yeast and salt.\n".write(to: root.appendingPathComponent("Samples/notes/Recipes/Bread.txt"), atomically: true, encoding: .utf8)
+        DemoSeed.write(to: root.path, liveRun: false, localOnly: true)
+    }
+
+    public static func snapshot(_ plan: Plan, commands: Commands) async throws {
+        let restic = try commands.restic(nil)
+        try await restic.initRepo(repo: plan.repo)
+        _ = try await restic.backup(plan: plan, host: HostIdentity.current().name, repo: plan.repo, job: ResticJob()) { _ in }
+        // Leave a new file for Preview Backup to discover.
+        try "Pick up flour\n".write(to: AppPaths.support.appendingPathComponent("Samples/notes/Groceries.txt"), atomically: true, encoding: .utf8)
+    }
+
     /// - Parameter liveRun: also fake an in-progress backup by spawning a detached `sleep` as the "runner"
     ///   (so the app sees a live pid). Off for selfcheck, which must not leak processes.
-    public static func write(to dir: String, liveRun: Bool = true) {
+    public static func write(to dir: String, liveRun: Bool = true, localOnly: Bool = false) {
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         setenv("MACREST_HOME", dir, 1)
         for ext in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: dir + "/history.sqlite" + ext) }
 
+        let source = localOnly ? dir + "/Samples" : "/tmp/demo-src"
         let kc = { (s: String) in SecretSource.keychain(service: s, account: "restic") }
         let b2 = Repo(id: "demo-b2", name: "Demo B2 bucket", uri: "b2:demo-bucket:sample", password: kc("demo-cloud-pass"),
                       env: ["B2_ACCOUNT_ID": kc("demo-cloud-keyid"), "B2_ACCOUNT_KEY": kc("demo-cloud-key"),
@@ -37,25 +63,37 @@ public enum DemoSeed {
         let docs = Repo(id: "demo-notes", name: "Demo notes (local)", uri: dir + "/repos/notes", password: pw)
         let archive = Repo(id: "demo-archive", name: "Demo archive (local)", uri: dir + "/repos/archive", password: pw)
 
-        let sched = Plan(id: "demo-scheduled", repo: Repo(id: "demo-scheduled", name: "Demo projects (local)", uri: dir + "/repos/scheduled", password: pw), paths: ["/tmp/demo-src/projects"],
+        let sched = Plan(id: "demo-scheduled", repo: Repo(id: "demo-scheduled", name: "Demo projects (local)", uri: dir + "/repos/scheduled", password: pw), paths: ["\(source)/projects"],
                          schedule: Schedule(kind: .daily, hour: 3, minute: 30, weekdays: [1, 3, 5]))
-        let running = Plan(id: "demo-running", repo: Repo(id: "demo-running", name: "Demo media (local)", uri: dir + "/repos/running", password: pw), paths: ["/tmp/demo-src/media"],
+        let running = Plan(id: "demo-running", repo: Repo(id: "demo-running", name: "Demo media (local)", uri: dir + "/repos/running", password: pw), paths: ["\(source)/media"],
                            schedule: Schedule(kind: .daily, hour: 1, minute: 0))
         let poolRepo = Repo(id: "demo-pool", name: "Demo pool", uri: "/Volumes/DEMO-POOL/restic", password: pw)
-        let pool = Plan(id: "demo-pool", repo: poolRepo, paths: ["/tmp/demo-src/projects"], schedule: Schedule(kind: .daily, hour: 4, minute: 0))
+        let pool = Plan(id: "demo-pool", repo: poolRepo, paths: ["\(source)/projects"], schedule: Schedule(kind: .daily, hour: 4, minute: 0))
 
-        var cfg = Config()
-        cfg.plans = [
-            Plan(id: "demo-cloud", repo: b2, paths: ["/tmp/demo-src"], excludeFiles: ["~/demo-excludes"],
+        var plans = [
+            Plan(id: "demo-cloud", repo: b2, paths: [source], excludeFiles: ["~/demo-excludes"],
                  schedule: Schedule(kind: .daily, hour: 10, minute: 17), extraTags: ["demo"]),
-            Plan(id: "demo-usb", repo: ssd, paths: ["/tmp/demo-src"], excludeFiles: ["~/demo-excludes"],
+            Plan(id: "demo-usb", repo: ssd, paths: [source], excludeFiles: ["~/demo-excludes"],
                  schedule: Schedule(kind: .interval, intervalHours: 6), retention: Retention(keepLast: 30, keepDaily: nil, keepWeekly: nil, keepMonthly: nil)),
-            Plan(id: "demo-nas", repo: nas, paths: ["/tmp/demo-src/pictures"], schedule: Schedule(kind: .hourly, minute: 3)),
-            Plan(id: "demo-notes", repo: docs, paths: ["/tmp/demo-src/notes"], schedule: Schedule(kind: .daily, hour: 2, minute: 0)),
+            Plan(id: "demo-nas", repo: nas, paths: ["\(source)/pictures"], schedule: Schedule(kind: .hourly, minute: 3)),
+            Plan(id: "demo-notes", repo: docs, paths: ["\(source)/notes"], schedule: Schedule(kind: .daily, hour: 2, minute: 0)),
             sched,
             running,
             pool,
         ]
+        if localOnly {
+            // Preserve the history scenarios without reaching external services, drives or Keychain.
+            for i in plans.indices {
+                plans[i].excludeFiles = []
+                if !plans[i].repo.uri.hasPrefix(dir + "/") {
+                    plans[i].repo.uri = dir + "/repos/" + plans[i].id
+                    plans[i].repo.password = pw
+                    plans[i].repo.env = [:]
+                }
+            }
+        }
+        var cfg = Config()
+        cfg.plans = plans
         cfg.upsert(archive)  // a repository no backup writes to: kept for browsing and restoring
         // A repository no plan uses yet, at an empty folder: Test Connection says "No repository here" (orange).
         try? FileManager.default.createDirectory(atPath: dir + "/repos/fresh", withIntermediateDirectories: true)
@@ -83,7 +121,6 @@ public enum DemoSeed {
             return "\(mb).\(i % 10) MiB added · \(10 + i % 40) new, \(i % 17) changed"
         }
         let dnsFail = "Fatal: unable to open repository at b2:demo-bucket:sample: dial tcp: lookup api.backblazeb2.com: no such host"
-        let plans = cfg.plans
 
         // demo-cloud: mostly fine, with network flakes that recover on retry, a partial run, a cancel,
         // and a currently failing streak (so the status card is red).
@@ -148,7 +185,7 @@ public enum DemoSeed {
 
         // What the last runs recorded about the repositories (the app's health and counts read these, not the repos).
         History.observe(SnapshotObservation(planID: dd.id, repoKey: dd.repo.ident, at: now.addingTimeInterval(-3 * hour + 20),
-                                            count: 17, newest: now.addingTimeInterval(-3 * hour)))
+                                            count: localOnly ? 1 : 17, newest: now.addingTimeInterval(-3 * hour)))
         History.observe(SnapshotObservation(planID: p.id, repoKey: p.repo.ident, at: now.addingTimeInterval(-7 * min + 200),
                                             count: 48, newest: now.addingTimeInterval(-7 * min + 190)))
 
@@ -160,7 +197,7 @@ public enum DemoSeed {
 
         // demo-running: a few healthy nights, then a backup in progress right now.
         for d in stride(from: 5, through: 0, by: -1) { run(running, Double(d) * day + 23 * hour, dur: 600, .success, added(d)) }
-        if liveRun {
+        if liveRun && !localOnly {
             let sleeper = Process()
             sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
             sleeper.arguments = ["14400"]

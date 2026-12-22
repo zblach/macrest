@@ -39,14 +39,14 @@ public enum Tone: String, CaseIterable, Codable, Sendable {
     }
     public var meaning: String {
         switch self {
-        case .scheduled: return "Set up and waiting for its first run."
-        case .busy: return "macrest is working on it right now."
-        case .ok: return "Last run succeeded and the snapshot is recent."
-        case .headsUp: return "A run failed or couldn’t start, or backed up but something after it didn’t finish (cleanup, unreadable files). Usually fixes itself."
-        case .needsYou: return "Halted after runs kept failing, overdue (no recent snapshot), or retention not running for days. Won’t fix itself."
-        case .cancelled: return "You stopped it."
-        case .paused: return "Turned off by you."
-        case .skipped: return "A run was deliberately not started."
+        case .scheduled: return "Waiting to start"
+        case .busy: return "Backup or cleanup running"
+        case .ok: return "Backed up"
+        case .headsUp: return "A run failed or has warnings"
+        case .needsYou: return "Review this backup"
+        case .cancelled: return "Stopped during a run"
+        case .paused: return "Schedule on hold"
+        case .skipped: return "Skipped before starting"
         }
     }
 }
@@ -123,15 +123,15 @@ public enum PlanHealth: Equatable {
         case .ok: return .ok
         case .okWithWarnings: return .headsUp
         case .cleanupStuck, .repeatedPartial: return .needsYou
-        case .failed, .couldntStart: return .headsUp
-        case .halted, .overdue: return .needsYou
+        case .failed, .couldntStart, .overdue: return .headsUp
+        case .halted: return .needsYou
         case .cancelled: return .cancelled
         case .skipped: return .skipped
         }
     }
     public var symbol: String {
         switch self {
-        case .queued, .waiting: return "hourglass"
+        case .queued, .waiting, .overdue: return "hourglass"
         case .stopping: return "stop.circle.fill"
         default: return tone.symbol
         }

@@ -7,52 +7,61 @@ import MacrestCore
 extension Tone {
     var color: Color {
         switch self {
-        // System colours only: each adapts to light, dark and Increase Contrast (HIG). Never the user's accent
-        // colour: it would make the language vary per machine. Every state also has its own glyph and label,
-        // so colour is never the only signal.
-        case .scheduled: return .indigo           // nearest adaptive cornflower: a blueprint, nothing yet
-        case .busy: return Self.busyColor         // with the spinning arrows
+        case .scheduled, .paused, .cancelled, .skipped: return .secondary
+        case .busy: return .blue
         case .ok: return .green
         case .headsUp: return .orange
         case .needsYou: return .red
-        case .cancelled: return .brown            // adaptive "dark red"; red stays reserved for needs-you
-        case .paused: return Color(nsColor: .secondaryLabelColor)
-        case .skipped: return Color(nsColor: .tertiaryLabelColor)
         }
     }
-    /// In progress: yellow in dark mode (10:1), blue in light mode, where system yellow is ~1.3:1 on the sidebar.
-    /// Both are system colours, so Increase Contrast still applies.
-    static let busyColor = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua,
-                                    .accessibilityHighContrastVibrantDark]) != nil ? .systemYellow : .systemBlue
-    })
 }
 
 extension PlanHealth {
-    var color: Color { tone.color }
+    var color: Color { isOverdue ? Self.overdueColor : tone.color }
+
+    // Mute the hourglass without making it translucent against the sidebar.
+    private static let overdueColor = Color(nsColor: NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return NSColor.systemOrange.blended(withFraction: 0.4, of: dark ? .systemGray : .darkGray) ?? .systemOrange
+    })
+}
+
+extension PlanState {
+    var color: Color { paused ? Tone.paused.color : health.color }
 }
 
 /// The colour key, shown from the ⓘ next to "Backups".
 struct LegendView: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Tone.allCases, id: \.self) { t in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    StatusSymbol(name: t.symbol).foregroundStyle(t.color).frame(width: 18)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(t.label).font(.callout.weight(.semibold)).foregroundStyle(.primary)
-                        Text(t.meaning).font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+            ForEach([Tone.scheduled, .busy, .ok], id: \.self) { t in
+                row(t.symbol, t.color, t.label, t.meaning)
+            }
+            Divider()
+            let overdue = PlanHealth.overdue(nil)
+            row(overdue.symbol, overdue.color, "Overdue", "No recent snapshot")
+            ForEach([Tone.headsUp, .needsYou], id: \.self) { t in
+                row(t.symbol, t.color, t.label, t.meaning)
+            }
+            Divider()
+            ForEach([Tone.paused, .cancelled, .skipped], id: \.self) { t in
+                row(t.symbol, t.color, t.label, t.meaning)
             }
         }
         .padding(14)
-        .frame(width: 320)
+        .fixedSize()
         // Shown from a List section header, whose style (secondary, single line, small caps) must not leak in.
         .textCase(nil)
         .lineLimit(nil)
         .foregroundStyle(.primary)
+    }
+
+    private func row(_ symbol: String, _ color: Color, _ title: String, _ detail: String) -> some View {
+        GridRow {
+            StatusSymbol(name: symbol).foregroundStyle(color).frame(width: 18)
+            Text(title).font(.callout.weight(.medium))
+            Text(detail).font(.callout).foregroundStyle(.secondary)
+        }
     }
 }
 

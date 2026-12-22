@@ -7,7 +7,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 APP="${1:-build/macrest.app}"
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+TAG="$(/usr/libexec/PlistBuddy -c 'Print :MacrestReleaseTag' "$APP/Contents/Info.plist" 2>/dev/null || true)"
+VERSION="${TAG#v}"
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+fi
 OUT="${2:-build/macrest-$VERSION.dmg}"
 # A release image comes from a commit, not from a working tree: refuse a -dirty or unknown build unless asked
 # (MACREST_ALLOW_DIRTY=1, for local experiments; the image then says so in its name).

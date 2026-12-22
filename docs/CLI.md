@@ -96,4 +96,12 @@ macrest-run status --json   # one JSON document (schema 1), ISO 8601 dates
   Repeating the same command leaves the schedule unchanged. Use a plan UUID to select one rotation member.
   The `enabled` field in status reports user intent, even during a manual run or an automatic halt.
 - `macrest-run run <plan>`: back up now.
+- `macrest-run run <plan> --dry-run` previews a saved plan. It reads the actual sources and
+  opens the repository using the saved credentials and exclusions. It reports new, changed and
+  unchanged file counts without creating a snapshot, recording a backup or running retention.
+  Exit code 3 means some files could not be read. Press Control-C to cancel.
+- `open -n /Applications/macrest.app --args --demo` opens the main app with sample plans and history.
+  Each launch uses a fresh temporary folder and disables scheduling. With restic installed,
+  **demo-notes** includes a real local snapshot. The other plans illustrate different backup states.
+  Use a separate folder for restores and avoid adding real credentials or destinations.
 - `macrest-run --version`: version, build and commit.

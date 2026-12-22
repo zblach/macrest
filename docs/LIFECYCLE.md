@@ -309,25 +309,12 @@ An attempt that did not succeed records a **reason** and a **class**. The class 
 
 ## 10. What the UI shows
 
-Everything derives from the unsatisfied intent's **delay**, the latest **reason** and the **window**, plus whether an attempt is running:
+The sidebar shows the current status icon and the next action or schedule. The overview explains the
+current state. Each history row keeps its own outcome after a retry succeeds. See the
+[colour key](DECISIONS.md#22-one-colour-map-tone-shown-in-a-legend) for the visual vocabulary.
 
-| Condition | Shown | Colour | Icon |
-|---|---|---|---|
-| an attempt is `preamble`/`execution`/`postamble`/`stopping` | "Running" with the phase | orange | spinning arrows / stop |
-| intent not yet due, or delay under grace | "Scheduled · next 03:30" | blue | calendar |
-| delayed, within the window | "Delayed 40 m · Mac was asleep" or "Retry at 10:40 · network unreachable" | yellow | triangle outline |
-| delay beyond the window (data unprotected) | "Overdue 31 h · last reason …" | red | triangle |
-| a permanent reason | "Blocked · restic not found" | red | triangle |
-| suspended | "Suspended until Tue 09:00" | gray | pause |
-| plan disabled | "Paused" | gray | pause |
-| no unsatisfied intent, last attempt succeeded | "Complete · 2 h ago" (warning glyph if it has warnings) | green | check |
-
-Orange means *something is executing right now*. Individual attempts in the history list always show their own outcome,
-so a failed first attempt stays visibly failed even when the intent is later satisfied. History rows for attempts that did not
-run carry their reason ("Couldn't start · /Volumes/Backup is not mounted", "Skipped · suspended").
-
-Today (✅) the sidebar derives health from the last finished run and the snapshot list; the card shows
-scheduled / running / complete / failed / cancelled / overdue / paused.
+A manual backup can show progress while scheduling stays paused. When it ends, the plan again shows Paused.
+A saved snapshot can coexist with pending cleanup or a retention review.
 
 ## 11. Invariants (each should be a selfcheck)
 

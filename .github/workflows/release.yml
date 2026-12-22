@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.1.0: builds, tests, signs, packages the disk image, attests it, and publishes a GitHub Release.
+# Tags like v0.1.0-rc1 publish prereleases. Tags like v0.1.0 publish stable releases.
 on:
   push:
     tags: ["v*"]
@@ -25,16 +25,10 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Tag matches the app version
-        run: |
-          want="${GITHUB_REF_NAME#v}"
-          have="$(grep -A0 -o 'CFBundleShortVersionString</key><string>[^<]*' scripts/build-app.sh | sed 's/.*<string>//')"
-          echo "tag $want, app $have"
-          test "$want" = "$have"
-
       - name: Build and test
         run: |
-          swift build -c release
+          swift build -c release --product macrest
+          swift build -c release --product macrest-run
           swift run selfcheck
           swift test
 
@@ -58,7 +52,9 @@ jobs:
         env:
           MACREST_REQUIRE_SIGN: "1"   # never fall back to ad-hoc: privacy grants would reset on every update
         run: |
-          scripts/build-app.sh
+          MACREST_RELEASE_TAG="$GITHUB_REF_NAME" scripts/build-app.sh
+          tag="$(/usr/libexec/PlistBuddy -c 'Print :MacrestReleaseTag' build/macrest.app/Contents/Info.plist)"
+          test "$tag" = "$GITHUB_REF_NAME"
           for b in build/macrest.app build/macrest.app/Contents/MacOS/macrest-run; do
             if grep -q "Signature=adhoc" <<<"$(codesign -dv "$b" 2>&1)"; then echo "$b is signed ad-hoc" >&2; exit 1; fi
           done
@@ -76,8 +72,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          prerelease=false
+          if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then prerelease=true; fi
           gh release create "$GITHUB_REF_NAME" "build/macrest-${GITHUB_REF_NAME#v}.dmg" build/SHA256SUMS \
-            --title "macrest ${GITHUB_REF_NAME#v}" --generate-notes
+            --title "macrest ${GITHUB_REF_NAME#v}" --generate-notes --prerelease="$prerelease"
 
       - name: Remove signing keychain
         if: always()

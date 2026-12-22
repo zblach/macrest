@@ -949,7 +949,8 @@ public enum History {
 
 /// The build that wrote a fact (stamped by build-app.sh into Info.plist).
 public enum BuildInfo {
-    public static var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev" }
+    public static var releaseTag: String? { Bundle.main.infoDictionary?["MacrestReleaseTag"] as? String }
+    public static var version: String { releaseTag.map { String($0.dropFirst()) } ?? "dev" }
     public static var build: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0" }
     public static var commit: String { Bundle.main.infoDictionary?["MacrestGitCommit"] as? String ?? "unknown" }
     public static var summary: String { "macrest \(version) (\(build), \(commit))" }

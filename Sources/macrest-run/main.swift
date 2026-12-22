@@ -8,6 +8,14 @@ import MacrestCore
 // Time Machine-style toast, runs restic through BackupRunner, records the result, then exits.
 
 let args = CommandLine.arguments
+if args.count == 4, args[1] == "compare-folder" {
+    History.readOnly = true
+    do {
+        let files = try CurrentFile.list(planID: args[2], path: args[3])
+        FileHandle.standardOutput.write(try JSONEncoder().encode(files))
+        exit(0)
+    } catch { exit(1) }
+}
 // Check under the same responsibility as the actual backup. Never open a source or resolve secrets here.
 if args.count == 2, args[1] == "privacy-check" {
     let access = Privacy.hasFullDiskAccess()
@@ -18,6 +26,30 @@ if args.count == 2, args[1] == "privacy-check" {
 }
 /// A plan named on the command line, by id or current name; anything unknown is passed through to be reported.
 func planID(_ s: String) -> String { ConfigStore.load().plan(matching: s)?.id ?? s }
+// Parse run options before migration or starting a worker. A mistyped preview must never start a backup.
+if args.count >= 2, args[1] == "run" {
+    let options = Array(args.dropFirst(3))
+    guard args.count >= 3, !args[2].hasPrefix("--"),
+          options.isEmpty || options == ["--manual"] || options == ["--dry-run"] ||
+          (options.count == 2 && options[0] == "--intent" && Int64(options[1]) != nil) else {
+        FileHandle.standardError.write(Data("usage: macrest-run run <plan> [--dry-run | --manual | --intent id]\n".utf8))
+        exit(64)
+    }
+    if options == ["--dry-run"] {
+        History.readOnly = true
+        signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        let job = ResticJob()
+        interrupt.setEventHandler { job.cancel() }
+        interrupt.resume()
+        Task { @MainActor in
+            let result = await BackupRunner.preview(args[2], job: job) { print($0); fflush(stdout) }
+            interrupt.cancel()
+            exit(result)
+        }
+        dispatchMain()
+    }
+}
 // An unreadable config stops everything that acts on it: alert once, exit. Never treated as "no plans".
 if args.count >= 2, ["tick", "run", "cleanup", "preflight", "pause", "resume"].contains(args[1]) {
     let config = ConfigStore.load()

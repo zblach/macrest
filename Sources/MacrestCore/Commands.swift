@@ -88,10 +88,13 @@ public struct Commands: Sendable {
         for (k, v) in extra { e[k] = v }
         let sp = try SpawnedProcess.launch(runner, args, env: e)
         let (lines, stream) = AsyncStream<String>.makeStream()
-        async let drained: Void = PipeLines.read(sp.stdout) { stream.yield($0) }
         async let errors: Void = PipeLines.read(sp.stderr) { _ in }
         async let delivered: Void = Self.deliver(lines, to: line)
-        await drained
+        await withTaskCancellationHandler {
+            await PipeLines.read(sp.stdout) { stream.yield($0) }
+        } onCancel: {
+            if args.last == "--dry-run" || args.first == "compare-folder", !sp.hasExited { sp.stop() }
+        }
         stream.finish()
         await delivered
         await errors
@@ -286,7 +289,26 @@ public struct Commands: Sendable {
         ConfigStore.save(config)
     }
     public func ls(_ repo: Repo, snapshot: String, path: String, resticPath: String?) async throws -> [Node] {
-        try await restic(resticPath).ls(snapshot: snapshot, path: path, repo: repo)
+        let job = ResticJob()
+        return try await withTaskCancellationHandler {
+            try await restic(resticPath).ls(snapshot: snapshot, path: path, repo: repo, job: job)
+        } onCancel: { job.cancel() }
+    }
+
+    public func currentFiles(planID: String, path: String) async throws -> [CurrentFile] {
+        var json = ""
+        let code = try await runRunner(["compare-folder", planID, path], env: [:]) { json = $0 }
+        guard code == 0 else { throw CocoaError(.fileReadUnknown) }
+        return try JSONDecoder().decode([CurrentFile].self, from: Data(json.utf8))
+    }
+
+    public func readAhead(_ repo: Repo, snapshot: String, paths: [String], resticPath: String?) async throws -> [String: [Node]] {
+        guard let mode = repo.browseAhead, !paths.isEmpty else { return [:] }
+        let job = ResticJob()
+        return try await withTaskCancellationHandler {
+            try await restic(resticPath).listFolders(snapshot: snapshot, paths: paths, recursive: mode == .tree,
+                                                     repo: repo, job: job, ahead: true)
+        } onCancel: { job.cancel() }
     }
     public func start(_ operation: RepositoryOperation, at repo: Repo) throws {
         _ = try SpawnedProcess.launch(runner, ["operation", repo.ref], env: env,

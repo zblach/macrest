@@ -312,6 +312,41 @@ public final class BackupRunner {
         } catch { return error.localizedDescription }
     }
 
+    /// Preview uses the saved plan but never claims a slot, records an attempt or enters cleanup.
+    public static func preview(_ name: String, job: ResticJob, report: (String) -> Void) async -> Int32 {
+        do {
+            let config = ConfigStore.load()
+            guard !config.loadFailed, let saved = config.plan(matching: name) else {
+                throw PreflightError("Cannot find the saved backup.")
+            }
+            let (plan, bin) = try validate(saved, planID: saved.id, config: config)
+            let writer = try await RepoWriteLock.acquire(plan.repo, planName: "Preview", timeout: 0, job: job)
+            defer { withExtendedLifetime(writer) {} }
+            let restic = try await resolved(bin, plan.repo)
+            if let issue = await Preflight.checks(plan, restic: restic, job: job, interactive: true,
+                                                  step: { report($0.label) }) {
+                throw PreflightError(issue)
+            }
+            let host = HostIdentity.read() ?? HostIdentity.make(seed: localHostNameSetting(), machineHostname: localHostname())
+            report(BackupPhase.parent.label)
+            let snapshots = try await restic.snapshots(repo: plan.repo, job: job)
+            let parent = ParentSelection.choose(plan, snapshots: snapshots, hosts: host.all)
+            if saved.usesVolume, try MountedVolumes.current().resolved(saved).paths != plan.paths {
+                throw PreflightError("Drive changed during preview")
+            }
+            report(BackupPhase.scanning.label)
+            let s = try await restic.backup(plan: plan, others: config.plans, host: host.name, repo: plan.repo,
+                                            job: job, parent: parent?.id, dryRun: true) { _ in }
+            let size = ByteCountFormatter.string(fromByteCount: s.totalBytesProcessed, countStyle: .file)
+            let counts = "\(s.filesNew) new · \(s.filesChanged) changed · \(s.filesUnmodified) unchanged · \(size) scanned"
+            report(s.incomplete ? "Some files were unreadable. \(counts)" : counts)
+            return s.incomplete ? 3 : 0
+        } catch {
+            report(job.cancelled ? "Preview cancelled." : Scrubber.current.scrub(error.localizedDescription))
+            return job.cancelled ? 130 : 1
+        }
+    }
+
     /// `edited`: a plan from the editor that may not be saved yet (`macrest-run preflight -`); its repository must be.
     public static func preflight(planID: String, edited: Plan? = nil, report unscrubbed: (String) -> Void) async -> Int32 {
         func report(_ line: String) { unscrubbed(Scrubber.current.scrub(line)) }

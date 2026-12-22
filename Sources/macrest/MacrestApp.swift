@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var promptObserver: NSObjectProtocol?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        guard !SampleSession.active else { return }
         // Must be set before launch finishes so a response that launched the app is delivered.
         UNUserNotificationCenter.current().delegate = responder
         Notifier.registerPromptCategory()
@@ -44,10 +45,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let a = DemoLaunch.appearance { NSApp.appearance = NSAppearance(named: a) }
     }
     /// Stay resident in the menu bar as a status item while the app is open.
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { SampleSession.active }
 }
 
 @main
+enum Launch {
+    @MainActor static func main() {
+        if SampleSession.active {
+            do { try DemoSeed.prepareSession() }
+            catch { NSApplication.shared.presentError(error); return }
+        }
+        MacrestApp.main()
+    }
+}
+
 struct MacrestApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var app = AppState()
@@ -75,11 +86,15 @@ struct MacrestApp: App {
         }
         Settings { SettingsView().environmentObject(app) }
             .commands {
+                CommandGroup(after: .help) {
+                    Button("Open Demo") { SampleSession.open() }.disabled(SampleSession.active)
+                }
                 CommandGroup(replacing: .appInfo) {
                     Button("About macrest") {
                         // Version, build and the commit it came from (with -dirty for a local build).
                         NSApp.orderFrontStandardAboutPanel(options: [
-                            .applicationVersion: "\(BuildInfo.version) (build \(BuildInfo.build))",
+                            .applicationVersion: BuildInfo.releaseTag.map { "Release \($0)" } ?? "Development",
+                            .version: BuildInfo.build,
                             .credits: NSAttributedString(string: "Commit \(BuildInfo.commit)\nA native macOS front end for restic. BSD-2-Clause.",
                                                          attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]),
                         ])
@@ -128,7 +143,7 @@ struct MenuContent: View {
             Text("⚠︎ “\(p.displayTitle)” · \(app.state(p).text)")
         }
         ForEach(app.overduePlans) { p in
-            Text("⚠︎ “\(p.displayTitle)”: no recent snapshot")
+            Label("“\(p.displayTitle)” · Overdue", systemImage: app.state(p).symbol)
         }
         Divider()
         ForEach(app.config.plans) { p in
@@ -140,7 +155,7 @@ struct MenuContent: View {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
         }
-        Toggle("Show in Menu Bar at Login", isOn: loginBinding)
+        if !SampleSession.active { Toggle("Show in Menu Bar at Login", isOn: loginBinding) }
         Button("Quit macrest") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }

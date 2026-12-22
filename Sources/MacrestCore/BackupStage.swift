@@ -18,7 +18,7 @@ public enum BackupStage: Int, Codable, CaseIterable {
     public var label: String { [CopyText.get("stage.prepare", "Prepare"), CopyText.get("stage.transfer", "Back up"), CopyText.get("stage.finish", "Finish")][rawValue] }
     public var title: String { [CopyText.get("title.prepare", "Preparing backup"), CopyText.get("title.transfer", "Backing up"), CopyText.get("title.finish", "Finishing backup")][rawValue] }
     public var symbol: String { ["magnifyingglass", "arrow.up", "gearshape"][rawValue] }
-    public var color: Color { self == .transfer ? .yellow : .blue }
+    public var color: Color { .blue }
 }
 
 extension RunStatus {

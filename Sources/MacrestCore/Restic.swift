@@ -378,20 +378,54 @@ public struct Restic {
         return d
     }
 
-    public func snapshots(repo: Repo, stored: StoredSecrets? = nil) async throws -> [Snapshot] {
-        let out = try await collect(["snapshots", "--json"], repo: repo, stored: stored)
+    public func snapshots(repo: Repo, stored: StoredSecrets? = nil, job: ResticJob? = nil) async throws -> [Snapshot] {
+        let out = try await collect(["snapshots", "--json"], repo: repo, stored: stored, job: job)
         return try Self.decoder.decode([Snapshot].self, from: Data(out.utf8)).sorted { $0.time > $1.time }
     }
 
     /// Immediate children of `path` inside a snapshot (needs restic >= 0.16).
-    public func ls(snapshot: String, path: String, repo: Repo, stored: StoredSecrets? = nil) async throws -> [Node] {
-        let out = try await collect(["ls", "--json", snapshot, path], repo: repo, stored: stored)
-        let dec = JSONDecoder()
-        let norm = { (s: String) in s.count > 1 && s.hasSuffix("/") ? String(s.dropLast()) : s }
-        return out.split(separator: "\n")
-            .compactMap { try? dec.decode(Node.self, from: Data($0.utf8)) }
-            .filter { norm($0.path) != norm(path) }
-            .sorted { $0.isDir != $1.isDir ? $0.isDir : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    public func ls(snapshot: String, path: String, repo: Repo, stored: StoredSecrets? = nil, job: ResticJob? = nil) async throws -> [Node] {
+        let folders = try await listFolders(snapshot: snapshot, paths: [path], recursive: false, repo: repo, stored: stored, job: job)
+        return folders[path] ?? []
+    }
+
+    /// restic accepts multiple directory filters in one invocation. Decode each line as it arrives
+    /// so read-ahead never buffers a second, unbounded copy of the tree as JSON.
+    func listFolders(snapshot: String, paths: [String], recursive: Bool, repo: Repo,
+                     stored: StoredSecrets? = nil, job: ResticJob?, ahead: Bool = false) async throws -> [String: [Node]] {
+        guard !paths.isEmpty else { return [:] }
+        let decoder = JSONDecoder()
+        let roots = Set(paths)
+        var result = Dictionary(uniqueKeysWithValues: roots.map { ($0, [Node]()) })
+        var count = 0
+        var failed = false
+        let args = ["ls", "--json"] + (recursive ? ["--recursive"] : []) + [snapshot] + paths
+        // PipeLines calls this serially on its reader thread and joins it before run returns.
+        let status = try await run(args, repo: repo, stored: stored, job: job, onStdout: { line in
+            guard !failed, job?.cancelled != true else { return }
+            guard let node = try? decoder.decode(Node.self, from: Data(line.utf8)) else {
+                if count == 0 && line.contains("\"hostname\"") { return } // snapshot header
+                failed = true
+                return
+            }
+            count += 1
+            if ahead && count > 100_000 { job?.cancel(); return }
+            let parent = (node.path as NSString).deletingLastPathComponent
+            if roots.contains(node.path) && !node.isDir {
+                result[node.path] = [node] // a single file can itself be a backup source
+            } else if node.path != "/" && (recursive || roots.contains(parent)) && !roots.contains(node.path) {
+                result[parent, default: []].append(node)
+                if recursive && node.isDir && result[node.path] == nil { result[node.path] = [] }
+            }
+        })
+        if job?.cancelled == true { throw CancellationError() }
+        guard status.status == 0 else { throw Self.fail(status, "ls") }
+        guard !failed else { throw ResticError(message: "Couldn’t read the complete snapshot listing.") }
+        for key in result.keys {
+            try Task.checkCancellation()
+            result[key]?.sort { $0.isDir != $1.isDir ? $0.isDir : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        return result
     }
 
     public func restore(snapshot: String, includes: [String], target: String, repo: Repo, stored: StoredSecrets? = nil,
@@ -436,9 +470,10 @@ public struct Restic {
     /// stream into phases, rates and recent lines, published at most twice a second through `onProgress`.
     /// `others`: the config's plans, so the readable label never matches another plan's pre-id tag.
     public func backup(plan: Plan, others: [Plan] = [], host: String, repo: Repo, stored: StoredSecrets? = nil, job: ResticJob,
-                       parent: String? = nil, tracker: ActivityTracker = ActivityTracker(),
+                       parent: String? = nil, tracker: ActivityTracker = ActivityTracker(), dryRun: Bool = false,
                        onProgress: @escaping (BackupProgress) -> Void) async throws -> BackupSummary {
         var a = ["backup", "--json", "-v", "--retry-lock", "10m", "--host", host, "--tag", plan.idTag]
+        if dryRun { a.append("--dry-run") }
         if let l = plan.labelTag(others: others) { a += ["--tag", l] }
         a += ["--tag", "created-by:macrest"]
         if let p = parent { a += ["--parent", p] }
@@ -468,7 +503,7 @@ public struct Restic {
         if job.cancelled { throw CancellationError() }
         // exit 3: snapshot written, but some source files could not be read.
         guard r.status == 0 || (r.status == 3 && summary.with { $0 != nil }) else { throw Self.fail(r, "backup") }
-        guard var s = summary.with({ $0 }), !s.snapshotId.isEmpty else {
+        guard var s = summary.with({ $0 }), dryRun || !s.snapshotId.isEmpty else {
             throw ResticError(message: "Could not verify the new snapshot. Retention skipped.", detail: r.stderr)
         }
         s.incomplete = r.status == 3

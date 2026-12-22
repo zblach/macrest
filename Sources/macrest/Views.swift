@@ -28,7 +28,7 @@ struct ContentView: View {
                                 StageIcon(live.stage, size: 21).frame(width: 24)
                             } else {
                                 StatusSymbol(name: state.symbol, spinning: !state.paused && h.spins)
-                                    .font(.system(size: 19)).foregroundStyle(state.tone.color).frame(width: 24)
+                                    .font(.system(size: 19)).foregroundStyle(state.color).frame(width: 24)
                             }
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p.name)
@@ -80,6 +80,7 @@ struct ContentView: View {
                 detail
             }
         }
+        .disabled(app.preparingSample)
         .onChange(of: app.config.plans.map(\.id)) { old, new in
             if let added = new.first(where: { !old.contains($0) }) { selection = .plan(added) }
         }
@@ -135,7 +136,11 @@ struct ContentView: View {
             Banner(text: "restic not found. Run `brew install restic`, or set its path in Settings.", color: .orange)
         }
         // README shots of demo data leave out the "demo data" banner (MACREST_CLEAN=1).
-        ForEach(DemoLaunch.clean ? [] : app.syncErrors, id: \.self) { Banner(text: $0, color: .red) }
+        if SampleSession.active {
+            Banner(text: app.preparingSample ? "Demo · Preparing a sample snapshot…" : "Demo · Temporary data, schedules off. Restores write to the folder you choose.", color: .blue)
+        } else {
+            ForEach(DemoLaunch.clean ? [] : app.syncErrors, id: \.self) { Banner(text: $0, color: .red) }
+        }
         if app.syncErrors.isEmpty, case .off(let why) = app.scheduler {
             // The switch is the user's (System Settings › Login Items): say so, and offer the way back.
             HStack {
@@ -185,6 +190,9 @@ struct ContentView: View {
             Text("Choose folders, a destination and a schedule.")
         } actions: {
             Button("New Backup…") { editing = Plan() }.buttonStyle(.borderedProminent)
+            if app.config.plans.isEmpty {
+                Button("Open Demo") { SampleSession.open() }.disabled(SampleSession.active)
+            }
         }
     }
 
@@ -255,6 +263,7 @@ struct PlanView: View {
     @State private var tab: Int
     @State private var logRecord: OperationRecord?
     @State private var reviewing: RetentionPreview?
+    @State private var previewing = false
 
     init(plan: Plan, edit: @escaping () -> Void, review: @escaping () -> Void) {
         self.review = review
@@ -278,6 +287,7 @@ struct PlanView: View {
             if tab == 0 { overview } else { SnapshotsView(plan: plan) }
         }
         .sheet(item: $logRecord) { LogSheet(record: $0) }
+        .sheet(isPresented: $previewing) { BackupPreview(plan: plan, commands: app.commands) }
         .sheet(item: $reviewing) { RetentionSheet(plan: plan, preview: $0).environmentObject(app) }
         .onAppear { if DemoLaunch.review { reviewing = app.state(plan).hold } }
         .navigationTitle(plan.displayTitle)
@@ -288,6 +298,9 @@ struct PlanView: View {
                         .disabled(!app.state(plan).canStop)
                         .help("Stop this backup")
                 } else {
+                    Button("Preview Backup…", systemImage: "doc.text.magnifyingglass") { previewing = true }
+                        .disabled(!app.state(plan).canStart)
+                        .help("Preview this backup without saving a snapshot")
                     Button("Back Up Now", systemImage: "play.fill") { app.backupNow(plan) }
                         .disabled(!app.state(plan).canStart).help("Back up now")
                 }
@@ -378,6 +391,7 @@ struct SnapshotsView: View {
     let plan: Plan
     /// A repository's own page: every snapshot, no "this backup" filter.
     var wholeRepository = false
+    @State private var folders = SnapshotFolders()
     @State private var snapshots: [Snapshot] = []
     @State private var refresh = 0
     private struct Listing: Equatable {
@@ -433,12 +447,14 @@ struct SnapshotsView: View {
                     TableColumn("ID") { Text($0.shortId).font(.callout.monospaced()) }
                 }
             }
-            .frame(minHeight: 180)
 
-            if let s = snapshots.first(where: { $0.id == selected }) {
-                SnapshotBrowser(plan: plan, snapshot: s).id(s.id)
+            if let s = shown.first(where: { $0.id == selected }) {
+                SnapshotBrowser(plan: plan, snapshot: s, folders: folders,
+                                local: !wholeRepository && FreshnessCheck.matches(plan, s, hosts: app.identity.all)).id(s.id)
             } else {
+                // Let the pane expand independently of the prompt's intrinsic width.
                 ContentUnavailableView("Select a snapshot to browse its files", systemImage: "folder")
+                    .frame(maxWidth: .infinity)
             }
         }
         .task(id: listing) { await load() }
@@ -450,6 +466,7 @@ struct SnapshotsView: View {
     private func load() async {
         loading = false
         selected = nil
+        folders = SnapshotFolders()
         snapshots = []
         guard !plan.repo.hasHooks else { error = Repo.reviewMessage; return }
         guard !listing.busy else { error = nil; return }
@@ -542,67 +559,189 @@ struct RepositoryView: View {
     }
 }
 
-struct SnapshotBrowser: View {
+/// Immutable snapshot contents, scoped to one listing. Refresh drops the entire cache.
+private final class SnapshotFolders {
+    private final class Folder {
+        let nodes: [Node]
+        init(_ nodes: [Node]) { self.nodes = nodes }
+    }
+    private let cache = NSCache<NSString, Folder>()
+    init() {
+        cache.totalCostLimit = 100_000
+    }
+
+    subscript(snapshot: String, path: String) -> [Node]? {
+        get { cache.object(forKey: (snapshot + ":" + path) as NSString)?.nodes }
+        set {
+            if let nodes = newValue {
+                cache.setObject(Folder(nodes), forKey: (snapshot + ":" + path) as NSString, cost: max(nodes.count, 1))
+            }
+        }
+    }
+}
+
+private struct SnapshotBrowser: View {
     @EnvironmentObject var app: AppState
     let plan: Plan
     let snapshot: Snapshot
-    @State private var path = "/"
-    @State private var nodes: [Node] = []
+    let folders: SnapshotFolders
+    let local: Bool
+    @State private var path: String
+    @State private var rows: [BrowserEntry] = []
     @State private var selection = Set<String>()
     @State private var error: String?
-    @State private var loading = false
+    @State private var loading = true
+    @State private var comparing = false
+    @State private var compared = false
+    @State private var ahead: [String] = []
+
+    init(plan: Plan, snapshot: Snapshot, folders: SnapshotFolders, local: Bool) {
+        self.plan = plan
+        self.snapshot = snapshot
+        self.folders = folders
+        self.local = local
+        let source = snapshot.paths.count == 1 ? snapshot.paths[0] : "/"
+        _path = State(initialValue: source.hasPrefix("/") ? ParentSelection.normalize(source) : "/")
+    }
+
+    private var canCompare: Bool {
+        local && CurrentFile.source(for: path, in: plan.paths) != nil &&
+            CurrentFile.source(for: path, in: snapshot.paths) != nil
+    }
+
+    private var canRestore: Bool {
+        !loading && (error == nil || !rows.isEmpty) &&
+            (selection.isEmpty || rows.filter { selection.contains($0.id) && $0.saved != nil }.count == selection.count)
+    }
+
+    private func navigate(_ folder: String) {
+        selection = []
+        if plan.repo.browseAhead == .level { ahead = [] }
+        loading = true
+        path = folder
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button { path = (path as NSString).deletingLastPathComponent; selection = [] } label: {
+                Button { navigate((path as NSString).deletingLastPathComponent) } label: {
                     Image(systemName: "chevron.up")
                 }
-                .disabled(path == "/")
-                Text(path).font(.callout.monospaced()).lineLimit(1).truncationMode(.head)
+                .disabled(path == "/").help("Enclosing folder")
+                Text(path).font(.callout.monospaced()).lineLimit(1).truncationMode(.head).help(path)
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
-                Button("Restore…", action: restore)
+                if canCompare {
+                    Toggle("Compare with Mac", isOn: $comparing).toggleStyle(.button)
+                        .help("Compare names, sizes and modification dates in this folder, including excluded files. File contents are not read.")
+                }
+                Button("Restore…", action: restore).disabled(!canRestore)
             }
             .padding(8)
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).padding(.horizontal, 8)
+            }
             Divider()
-            if let e = error { Text(e).font(.callout).foregroundStyle(.red).padding(8) }
-            List(nodes, selection: $selection) { n in
-                HStack {
-                    Image(systemName: n.isDir ? "folder.fill" : "doc")
-                        .foregroundStyle(n.isDir ? Color.blue : Color.secondary)
-                    Text(n.name)
-                    Spacer()
-                    if let s = n.size, !n.isDir {
-                        Text(ByteCountFormatter.string(fromByteCount: s, countStyle: .file))
-                            .font(.caption).foregroundStyle(.secondary)
+            Group {
+                if compared {
+                    Table(rows, selection: $selection) {
+                        TableColumn("Name") { row in fileName(row) }
+                        TableColumn("Snapshot") { row in
+                            metadata(row.saved?.size, row.saved?.mtime, present: row.saved != nil)
+                        }
+                        TableColumn("This Mac") { row in
+                            metadata(row.current?.size, row.current?.modified, present: row.current != nil)
+                        }
+                        TableColumn("Difference") { row in Text(row.difference).help(row.difference) }
                     }
-                    if let m = n.mtime {
-                        Text(m.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption).foregroundStyle(.secondary).frame(width: 130, alignment: .trailing)
+                } else {
+                    Table(rows, selection: $selection) {
+                        TableColumn("Name") { row in fileName(row) }
+                        TableColumn("Date Modified") { row in
+                            if let time = row.saved?.mtime { Text(time.formatted(date: .abbreviated, time: .shortened)) }
+                        }
+                        TableColumn("Size") { row in
+                            if let size = row.saved?.size { Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
+                        }
                     }
                 }
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) { if n.isDir { path = n.path; selection = [] } }
+            }
+            .contextMenu(forSelectionType: String.self) { _ in } primaryAction: { ids in
+                if ids.count == 1, let folder = rows.first(where: { ids.contains($0.id) })?.saved, folder.isDir {
+                    navigate(folder.path)
+                }
             }
         }
-        .task(id: path) { await load() }
+        .onChange(of: comparing) { selection = [] }
+        .task(id: Request(path: path, comparing: comparing)) { await load() }
+        .task(id: ahead) { await prefetch(ahead) }
+    }
+
+    private struct Request: Equatable {
+        let path: String
+        let comparing: Bool
+    }
+
+    private func fileName(_ row: BrowserEntry) -> some View {
+        Label(row.name, systemImage: row.isDirectory ? "folder.fill" : "doc")
+            .lineLimit(1).truncationMode(.middle).help(row.name)
+    }
+
+    private func metadata(_ size: Int64?, _ date: Date?, present: Bool) -> some View {
+        let bytes = size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+        let time = date?.formatted(date: .numeric, time: .shortened)
+        let label = [bytes, time].compactMap { $0 }.joined(separator: " · ")
+        return Text(present ? label : "—").lineLimit(1).help(label)
     }
 
     private func load() async {
         loading = true
         error = nil
-        nodes = []
+        compared = false
+        rows = []
         defer { if !Task.isCancelled { loading = false } }
         do {
-            let result = try await app.ls(plan, snapshot: snapshot.id, path: path)
-            try Task.checkCancellation()
-            nodes = result
+            let nodes: [Node]
+            if let cached = folders[snapshot.id, path] {
+                nodes = cached
+            } else {
+                nodes = try await app.ls(plan, snapshot: snapshot.id, path: path)
+                try Task.checkCancellation()
+                folders[snapshot.id, path] = nodes
+            }
+            rows = BrowserEntry.rows(nodes, current: nil, path: path)
+            if let mode = plan.repo.browseAhead, ahead.isEmpty {
+                // Batch one level in a single ls. Limit argv and leave the rest on demand.
+                var missing = [String]()
+                var bytes = 0
+                for node in nodes where node.isDir && folders[snapshot.id, node.path] == nil {
+                    bytes += node.path.utf8.count + 1
+                    guard bytes <= 64 * 1024 else { break }
+                    missing.append(node.path)
+                }
+                if !missing.isEmpty { ahead = mode == .tree ? [path] : missing }
+            }
+            if comparing && canCompare {
+                do {
+                    let live = try await app.commands.currentFiles(planID: plan.id, path: path)
+                    try Task.checkCancellation()
+                    rows = BrowserEntry.rows(nodes, current: live, path: path)
+                    compared = true
+                } catch {
+                    if !Task.isCancelled { self.error = "Current folder unavailable. Showing the snapshot only." }
+                }
+            }
         } catch {
-            guard !Task.isCancelled else { return }
-            self.error = error.localizedDescription
-            nodes = []
+            if !Task.isCancelled { self.error = error.localizedDescription }
         }
+    }
+
+    private func prefetch(_ paths: [String]) async {
+        guard !paths.isEmpty else { return }
+        // Speculative reads are optional. Never cache partial results or replace a visible error.
+        guard let result = try? await app.commands.readAhead(plan.repo, snapshot: snapshot.id, paths: paths,
+                                                           resticPath: app.config.resticPath), !Task.isCancelled else { return }
+        for (folder, nodes) in result { folders[snapshot.id, folder] = nodes }
     }
 
     private func restore() {
@@ -638,6 +777,7 @@ enum DemoLaunch {
     private static let env = ProcessInfo.processInfo.environment
     private static var demo: Bool { !(env["MACREST_HOME"] ?? "").isEmpty }
     static func selection(in config: Config) -> Selection? {
+        if SampleSession.active { return config.plan(matching: "demo-notes").map { .plan($0.id) } }
         guard demo, let s = env["MACREST_SELECT"], !s.isEmpty else { return nil }
         if s == "activity" { return .activity }
         if s == "destinations" { return .destinations }
@@ -755,7 +895,7 @@ struct StatusCard: View {
         case .skipped(let d):
             return ("Skipped", rel.localizedString(for: d, relativeTo: Date()), Tone.skipped.symbol, Tone.skipped.color)
         case .overdue(let d):
-            return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", Tone.needsYou.symbol, Tone.needsYou.color)
+            return ("Overdue", d.map { "No snapshot since " + rel.localizedString(for: $0, relativeTo: Date()) } ?? "No snapshot found", state.symbol, state.color)
         case .neverRun:
             return (next == nil ? "Ready" : "Scheduled", next ?? plan.schedule.summary, state.symbol, state.tone.color)
         }
@@ -809,8 +949,8 @@ struct StatusCard: View {
         .contentShape(Rectangle())
         .onTapGesture { if app.liveProgress(plan) != nil { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } }
         .padding(14)
-        .background(c.color.opacity(0.13), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(c.color.opacity(0.35)))
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator))
     }
 }
 

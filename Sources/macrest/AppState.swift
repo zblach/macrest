@@ -58,8 +58,10 @@ final class AppState: ObservableObject {
     /// This install's snapshot host name and older names; see `HostIdentity`.
     @Published private(set) var identity = HostIdentity.current()
 
+    @Published var preparingSample = false
+
     init() {
-        Notifier.requestAuth()
+        if !SampleSession.active { Notifier.requestAuth() }
         // The app only reads the execution log; what it records goes to macrest-run (DECISIONS 33).
         History.readOnly = true
         let commands = self.commands
@@ -75,6 +77,14 @@ final class AppState: ObservableObject {
         }
         reloadHistory()
         refreshScheduler(firstLaunch: true)
+        if SampleSession.active, !resticMissing, let plan = config.plan(matching: "demo-notes") {
+            preparingSample = true
+            Task {
+                defer { preparingSample = false }
+                do { try await DemoSeed.snapshot(plan, commands: commands) }
+                catch { alert = "Couldn’t prepare the sample snapshot. \(error.localizedDescription)" }
+            }
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.reloadHistory(); self?.refreshScheduler() }
         }
@@ -200,7 +210,7 @@ final class AppState: ObservableObject {
     }
 
     private func notifyOverdue() {
-        guard History.available else { return }  // an unreadable log is "unknown", not overdue
+        guard !SampleSession.active, History.available else { return }  // an unreadable log is "unknown", not overdue
         for p in overduePlans where notifiedOverdue.insert(p.id).inserted {
             Notifier.post("Backup overdue: \(p.name)", health(of: p).text, planID: p.id)
         }

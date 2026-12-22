@@ -4,6 +4,35 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
 
+# Use the exact release tag. A copy without .git can supply both values from its source checkout.
+tag="${MACREST_RELEASE_TAG:-}"
+pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc[1-9][0-9]*)?$'
+if [[ -n "$tag" && ! "$tag" =~ $pattern ]]; then
+  echo "Expected a release tag like v0.1.0-rc1 or v0.1.0, got '$tag'" >&2
+  exit 1
+fi
+if [[ -e .git ]]; then
+  GIT_COMMIT="$(git rev-parse --short=12 HEAD)"
+  changes="$(git status --porcelain)"
+  if [[ -n "$changes" ]]; then
+    GIT_COMMIT="$GIT_COMMIT-dirty"
+  elif [[ -n "$tag" ]]; then
+    if [[ "$(git rev-parse --verify "refs/tags/$tag^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+      echo "Release tag $tag does not point to HEAD" >&2
+      exit 1
+    fi
+  else
+    while read -r candidate; do
+      if [[ "$candidate" =~ $pattern ]]; then tag="$candidate"; break; fi
+    done < <(git -c versionsort.suffix=-rc tag --points-at HEAD --sort=-version:refname 'v*')
+  fi
+fi
+GIT_COMMIT="${GIT_COMMIT:-unknown}"
+if [[ -n "$tag" && ( "$GIT_COMMIT" == *-dirty || "$GIT_COMMIT" == unknown ) ]]; then
+  echo "Cannot stamp release $tag from $GIT_COMMIT" >&2
+  exit 1
+fi
+
 # selfcheck uses @testable import, which release builds reject: build only the shipped products
 swift build -c "$CONFIG" --product macrest
 swift build -c "$CONFIG" --product macrest-run
@@ -33,7 +62,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>macrest</string>
   <key>CFBundleExecutable</key><string>macrest</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.0.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -45,11 +74,11 @@ PLIST
 # Build number: the commit count (BUILD_NUMBER overrides it, e.g. when building from a copy without .git).
 BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist"
-# The commit the build came from, with -dirty when the tree had uncommitted changes (GIT_COMMIT overrides it, e.g.
-# when building from a copy without .git). Shown in About and `macrest-run --version`, and recorded on every run.
-if [[ -z "${GIT_COMMIT:-}" ]]; then
-  GIT_COMMIT="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-  [[ "$GIT_COMMIT" != unknown && -n "$(git status --porcelain 2>/dev/null)" ]] && GIT_COMMIT="$GIT_COMMIT-dirty"
+if [[ -n "$tag" ]]; then
+  # Keep the macOS version numeric and preserve the full tag for display.
+  version="${tag#v}"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%-rc*}" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :MacrestReleaseTag string $tag" "$APP/Contents/Info.plist"
 fi
 /usr/libexec/PlistBuddy -c "Add :MacrestGitCommit string $GIT_COMMIT" "$APP/Contents/Info.plist"
 

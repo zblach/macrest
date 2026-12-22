@@ -693,7 +693,7 @@ struct RepositoryEditor: View {
     /// Fingerprint of everything Test Connection depends on; any change makes the light untested again.
     private var inputsKey: Int {
         var h = Hasher()
-        var r = assemble(); r.id = ""; r.name = ""
+        var r = assemble(); r.id = ""; r.name = ""; r.browseAhead = nil
         h.combine(r); h.combine(stored())
         return h.finalize()
     }
@@ -719,7 +719,7 @@ struct RepositoryEditor: View {
 
     var body: some View {
         EditorSheet(light: light, step: step, connectedText: connectedText, testTitle: "Test Connection",
-                    optionsCaption: "Environment variables and extra restic flags.",
+                    optionsCaption: "Snapshot browsing, environment variables and extra restic flags.",
                     optionsOpen: $optionsOpen, saveTitle: isNew ? "Add" : "Save", canTest: valid, canSave: valid, busy: busy,
                     width: 600, height: 620, test: test, save: {
                         let r = assemble()
@@ -819,6 +819,13 @@ struct RepositoryEditor: View {
 
     @ViewBuilder private var options: some View {
         VStack(alignment: .leading, spacing: 12) {
+            labelled("Snapshot browsing", "Loading ahead reads folder metadata in the background. Large trees can increase transfer costs. File contents stay in the destination until restore.") {
+                Picker("Load ahead", selection: $repo.browseAhead) {
+                    Text("On demand").tag(Repo.BrowseAhead?.none)
+                    Text("One level ahead").tag(Repo.BrowseAhead?.some(.level))
+                    Text("Entire folder tree").tag(Repo.BrowseAhead?.some(.tree))
+                }.labelsHidden()
+            }
             labelled("Extra environment variables", "Passed to restic as well, for backends or settings the form above doesn't cover.") {
                 // One compact row per variable, by id (not by index), so removing any row, saved or not, is safe.
                 // Nothing here is saved until Save; Cancel drops every change.
