@@ -5,6 +5,17 @@ on:
   push:
     tags: ["v*"]
 
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing prerelease tag to rebuild
+        required: true
+        type: string
+      commit:
+        description: Expected full commit SHA for that tag
+        required: true
+        type: string
+
 permissions:
   contents: write       # create the release
   id-token: write       # build provenance (Sigstore)
@@ -12,12 +23,33 @@ permissions:
 
 jobs:
   release:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+    concurrency: release-${{ inputs.tag || github.ref_name }}
     runs-on: xcode-27   # arm64, Xcode 27 (actions/runner-images)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0  # the build number is the commit count
+
+      - name: Validate release source
+        env:
+          EXPECTED: ${{ inputs.commit || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]]
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$EXPECTED"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            git merge-base --is-ancestor "$EXPECTED" HEAD
+            test "$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease)" = true
+            git checkout --detach "$EXPECTED"
+          fi
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
 
       - name: Toolchain
         run: |
@@ -37,6 +69,10 @@ jobs:
           P12: ${{ secrets.MACREST_SIGNING_P12 }}
           P12_PASSWORD: ${{ secrets.MACREST_SIGNING_P12_PASSWORD }}
         run: |
+          if [[ -z "$P12" || -z "$P12_PASSWORD" ]]; then
+            echo "::error::Configure MACREST_SIGNING_P12 and MACREST_SIGNING_P12_PASSWORD before signing."
+            exit 1
+          fi
           kc="$RUNNER_TEMP/signing.keychain-db"
           kcpw="$(uuidgen)"
           echo "$P12" | base64 --decode > "$RUNNER_TEMP/id.p12"
@@ -52,31 +88,51 @@ jobs:
         env:
           MACREST_REQUIRE_SIGN: "1"   # never fall back to ad-hoc: privacy grants would reset on every update
         run: |
-          MACREST_RELEASE_TAG="$GITHUB_REF_NAME" scripts/build-app.sh
+          MACREST_RELEASE_TAG="$RELEASE_TAG" scripts/build-app.sh
           tag="$(/usr/libexec/PlistBuddy -c 'Print :MacrestReleaseTag' build/macrest.app/Contents/Info.plist)"
-          test "$tag" = "$GITHUB_REF_NAME"
+          test "$tag" = "$RELEASE_TAG"
           for b in build/macrest.app build/macrest.app/Contents/MacOS/macrest-run; do
             if grep -q "Signature=adhoc" <<<"$(codesign -dv "$b" 2>&1)"; then echo "$b is signed ad-hoc" >&2; exit 1; fi
           done
-          scripts/make-dmg.sh build/macrest.app "build/macrest-${GITHUB_REF_NAME#v}.dmg"
-          codesign --sign "macrest local signing" "build/macrest-${GITHUB_REF_NAME#v}.dmg"
+          scripts/make-dmg.sh build/macrest.app "build/macrest-${RELEASE_TAG#v}.dmg"
+          codesign --sign "macrest local signing" "build/macrest-${RELEASE_TAG#v}.dmg"
           codesign --verify --deep --strict build/macrest.app
-          (cd build && shasum -a 256 "macrest-${GITHUB_REF_NAME#v}.dmg" > SHA256SUMS)
+          (cd build && shasum -a 256 "macrest-${RELEASE_TAG#v}.dmg" > SHA256SUMS)
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: build/macrest-*.dmg
 
-      - name: Publish release
+      - name: Verify provenance and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          prerelease=false
-          if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then prerelease=true; fi
-          gh release create "$GITHUB_REF_NAME" "build/macrest-${GITHUB_REF_NAME#v}.dmg" build/SHA256SUMS \
-            --title "macrest ${GITHUB_REF_NAME#v}" --generate-notes --prerelease="$prerelease"
+          set -euo pipefail
+          cd build
+          dmg="macrest-${RELEASE_TAG#v}.dmg"
+          shasum -a 256 -c SHA256SUMS
+          codesign --verify --strict "$dmg"
+          for delay in 0 5 15 30; do
+            sleep "$delay"
+            if gh attestation verify "$dmg" -R "$GH_REPO" --deny-self-hosted-runners \
+                --signer-workflow "$GH_REPO/.github/workflows/release.yml"; then
+              break
+            fi
+            if [[ "$delay" == 30 ]]; then exit 1; fi
+          done
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease)" = true
+            gh release upload "$RELEASE_TAG" "$dmg" SHA256SUMS --clobber
+          else
+            prerelease=false
+            if [[ "$RELEASE_TAG" == *-rc* ]]; then prerelease=true; fi
+            gh release create "$RELEASE_TAG" "$dmg" SHA256SUMS --verify-tag \
+              --title "macrest ${RELEASE_TAG#v}" --generate-notes --prerelease="$prerelease"
+          fi
 
       - name: Remove signing keychain
         if: always()
-        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+        run: |
+          rm -f "$RUNNER_TEMP/id.p12"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
