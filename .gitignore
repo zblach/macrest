@@ -3,4 +3,12 @@ build/
 *.xcodeproj
 .DS_Store
 **/.claude/.cc-writes
+
+# Local app bundles and release artifacts
 /macrest.app/
+/macrest-*.dmg
+/SHA256SUMS
+
+# Local working notes
+/docs/HANDOFF.md
+/docs/STATE-HANDOFF.md
