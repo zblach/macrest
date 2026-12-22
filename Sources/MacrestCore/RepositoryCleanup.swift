@@ -69,8 +69,10 @@ enum Cleanup {
         guard let repo = config.repository(matching: repositoryRef) else { report("No repository \(repositoryRef)"); return 2 }
         guard !repo.hasHooks else { report(Repo.reviewMessage); return 2 }
         func work(_ current: Config) -> [(Plan, CleanupState.Pending)] {
-            CleanupState.pending(in: current).compactMap { pending in
-                guard let plan = current.plans.first(where: { $0.id == pending.planID && $0.repo == repo }) else { return nil }
+            let projection = History.projection()
+            return projection.pending(in: current).compactMap { pending in
+                guard let plan = current.plans.first(where: { $0.id == pending.planID && $0.repo == repo }),
+                      force || !projection.paused(plan) else { return nil }
                 return (plan, pending)
             }
         }

@@ -59,9 +59,7 @@ check(Scheduler.decide(plan, covered: date(2026, 12, 20, 3, 30), lastAttempt: ni
 check(Scheduler.decide(plan, covered: nil, lastAttempt: nil, now: date(2026, 12, 20, 3, 30).addingTimeInterval(30), calendar: cal).run == date(2026, 12, 20, 3, 30)
       && Scheduler.decide(plan, covered: nil, lastAttempt: nil, now: date(2026, 12, 20, 4, 30), calendar: cal) == Scheduler.Decision(),
       "a new plan starts at its next slot; it doesn't catch up on the past")
-var paused = plan; paused.enabled = false
-check(Scheduler.decide(paused, covered: nil, lastAttempt: date(2026, 12, 1, 0, 0), now: date(2026, 12, 20, 12, 0), calendar: cal) == Scheduler.Decision(),
-      "a paused plan starts nothing")
+check(!StatusInputs(config: Config()).state(plan).schedulePaused, "without a pause event the schedule starts active")
 // the pre-start question, 5 minutes ahead, and what each answer does at the slot
 var asking = plan; asking.askFirst = true
 let slot330 = date(2026, 12, 20, 3, 30)
@@ -489,7 +487,8 @@ func chattyCheck() async {
     chmod(script, 0o755)
     let count = Locked(0)
     let t0 = Date()
-    let r = try? await Restic(binary: URL(fileURLWithPath: script), env: [:]).run([], repo: Repo(uri: "/r")) { _ in count.with { $0 += 1 } }
+    let r = try? await Restic(binary: URL(fileURLWithPath: script), env: [:]).run(
+        [], repo: Repo(uri: "/r"), onStdout: { _ in count.with { $0 += 1 } })
     check(r?.status == 0 && count.with { $0 } == 20000 && Date().timeIntervalSince(t0) < 10,
           "20,000 lines on stdout with a silent stderr are all read while the process runs (\(count.with { $0 }))")
     try? FileManager.default.removeItem(atPath: script)
@@ -765,7 +764,7 @@ check(legacy?.repositories.count == 2, "old config: one repository per location 
 let tank = legacy?.plans.first { $0.id == "zfs-b" }?.repo
 check(tank?.setupCommand == "anylinuxfs mount tank" && tank?.setupTimeout == 200 && tank?.teardownCommand == "anylinuxfs unmount",
       "old config: hooks move to the shared repository, so both plans get them")
-check(legacy?.plans.first { $0.id == "cloud" }?.enabled == false && legacy?.plans.first { $0.id == "zfs-a" }?.paths == ["/a"],
+check(legacy?.plans.first { $0.id == "cloud" }?.legacyPaused == true && legacy?.plans.first { $0.id == "zfs-a" }?.paths == ["/a"],
       "old config: plan settings kept")
 // Old restore-only plans become just their repository.
 let roJSON = #"""
@@ -1046,6 +1045,9 @@ func endToEnd() async {
     check(forgotten().count == 2 && RetentionGuard.held(planID: nid)?.remove.count == 20, "a confirmation doesn't cover snapshots that weren't on the list")
     // keep all: retention pauses, and no forget runs at all
     var kept = ConfigStore.load()
+    Commands(runner: "/nonexistent", home: nil).decideRetention(hold2!, .keep, in: &kept)
+    check(!ConfigStore.load().plans[1].retentionPaused && RetentionGuard.held(planID: nid)?.remove.count == 20,
+          "a stale Keep answer cannot pause retention or dismiss a newer review")
     Commands(runner: "/nonexistent", home: nil).decideRetention(RetentionGuard.held(planID: nid)!, .keep, in: &kept)
     let previews = History.events(type: "retention_preview").count
     _ = await BackupRunner(planID: nid).run()
@@ -1252,6 +1254,17 @@ func endToEnd() async {
     gone.plans[0].schedule = Schedule(kind: .connected)
     ConfigStore.save(gone)
     started = []
+    let usb = gone.plans[0]
+    let beforePause = History.projection().cursor
+    check(History.setPaused(true, for: usb) && History.setPaused(true, for: usb) &&
+          History.events(type: "plan_paused", planID: usb.id).count == 1, "pause is idempotent")
+    Scheduler.tick(now: reconnect, runner: "", volumes: online) { _, args in started.append(args) }
+    check(started.isEmpty && StatusStore.load().state(usb).schedulePaused, "reconnect cannot unpause a backup")
+    check(History.setPaused(false, for: usb) && History.setPaused(false, for: usb) &&
+          History.events(type: "plan_resumed", planID: usb.id).count == 1, "resume is idempotent")
+    let stale = OperationRecord(kind: .backup, planID: usb.id, repoID: usb.repo.ident, title: "stale")
+    check(!History.append(stale, scheduleCursor: beforePause) &&
+          History.events(type: "attempt_started", planID: usb.id).isEmpty, "pause and resume invalidate an already dispatched worker")
     for offset in [0, 30, 60] {
         Scheduler.tick(now: reconnect.addingTimeInterval(Double(offset)), runner: "", volumes: online) { _, args in started.append(args) }
     }

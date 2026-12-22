@@ -3,6 +3,63 @@ import Testing
 @testable import MacrestCore
 
 struct CoreTests {
+    @MainActor @Test func stopDuringLockWaitRegistration() async throws {
+        let repo = Repo(uri: "/test/" + UUID().uuidString)
+        let holder = try await RepoWriteLock.acquire(repo, planName: "first")
+        defer { withExtendedLifetime(holder) {} }
+        let job = ResticJob()
+        let start = Date()
+        do {
+            _ = try await RepoWriteLock.acquire(repo, planName: "second", timeout: 5, job: job) { _ in
+                job.cancel()
+            }
+            Issue.record("Cancelled waiter acquired the lock")
+        } catch is CancellationError {
+            #expect(Date().timeIntervalSince(start) < 2)
+        }
+    }
+
+    @Test func destinationChangesPreserveCoverageAndReview() throws {
+        let a = Repo(uri: "/a"), b = Repo(uri: "/b")
+        func config(_ repo: Repo) -> Config {
+            var config = Config()
+            config.plans = [Plan(id: "p", repo: repo, paths: ["/source"])]
+            return config
+        }
+        func event(_ id: Int64, _ repo: String, _ type: String, _ payload: String) -> History.Event {
+            var e = History.Event(at: Date(timeIntervalSince1970: Double(id)), planID: "p",
+                                  repoKey: repo, type: type, payload: payload)
+            e.id = id
+            return e
+        }
+        let preview = #"{"reason":"large","remove":[{"id":"snapshot"}]}"#
+        let facts = [
+            event(1, a.ident, "observation", #"{"count":1,"newest":1}"#),
+            event(2, a.ident, "retention_preview", preview),
+            event(3, b.ident, "observation", #"{"count":0}"#),
+            event(4, b.ident, "retention_preview", preview),
+            event(5, "", "retention_decision", #"{"preview":4,"decision":"confirm"}"#),
+            event(6, a.ident, "observation", #"{"unavailable":true}"#),
+            event(7, a.ident, "retention_preview", preview),
+            event(8, "", "retention_decision", #"{"preview":2,"decision":"confirm"}"#)
+        ]
+        var incremental = History.Projection(), cold = History.Projection()
+        for fact in facts { incremental.apply([fact]) }
+        cold.apply(facts)
+        for history in [incremental, cold] {
+            let prior = try #require(history.observations(in: config(a))["p"])
+            #expect(prior.count == 1)
+            #expect(prior.failedAt == facts[5].at)
+            #expect(history.observations(in: config(b))["p"]?.count == 0)
+            #expect(history.reviews["p"]?[b.ident]?.decision == .confirm)
+            #expect(history.holds(in: config(b)).isEmpty)
+            let held = history.holds(in: config(a))
+            #expect(held["p"]?.id == 7)
+            let answer = event(9, "", "retention_decision", #"{"preview":7,"decision":"keep"}"#)
+            #expect(History.Event.fromApp([facts[7], answer, answer], held: held) == [answer])
+        }
+    }
+
     @Test func incrementalFactsRespectScopeAndRevocation() {
         var projection = History.Projection()
         func event(_ type: String, _ payload: String, _ repo: String = "r") -> History.Event {
@@ -36,8 +93,51 @@ struct CoreTests {
         #expect(!inputs.busy(plan.repo))
     }
 
+    @Test func userPauseIsIndependentOfHealth() throws {
+        var plan = Plan(id: "p", repo: Repo(uri: "/r"), paths: ["/source"])
+        var config = Config()
+        config.plans = [plan]
+        let now = Date(timeIntervalSince1970: 10000)
+        let pause = History.Event(at: now, planID: plan.id, repoKey: "", type: "plan_paused", payload: "{}")
+        let resume = History.Event(at: now.addingTimeInterval(60), planID: plan.id, repoKey: "", type: "plan_resumed", payload: "{}")
+        let old = History.Intent(id: 1, at: now, planID: plan.id, repoKey: plan.repo.ident,
+                                 type: "scheduled", payload: #"{"slot":10000}"#)
+        var projection = History.Projection()
+        projection.apply([pause])
+        let failures = (1...HaltPolicy.threshold).map { n in
+            var run = OperationRecord(kind: .backup, planID: plan.id, repoID: plan.repo.ident, title: "failed")
+            run.start = now.addingTimeInterval(-Double(n))
+            run.status = .failed
+            return run
+        }
+        var inputs = StatusInputs(config: config, projection: projection, intents: [old], now: now)
+        inputs.history = failures
+        #expect(inputs.state(plan).failures == HaltPolicy.threshold)
+        #expect(inputs.state(plan).nextAction == .paused)
+        #expect(inputs.state(plan).canStart)
+        var manual = OperationRecord(kind: .backup, planID: plan.id, repoID: plan.repo.ident, title: "manual")
+        inputs.history.insert(manual, at: 0)
+        #expect(inputs.state(plan).nextAction == .running)
+        #expect(Status.overview(inputs, scheduler: .on).plans.first?.enabled == false)
+        manual.status = .success
+        inputs.history[0] = manual
+        #expect(inputs.state(plan).failures == 0)
+        #expect(inputs.state(plan).nextAction == .paused)
+        plan.repo = Repo(uri: "/other")
+        #expect(inputs.state(plan).schedulePaused)
+        projection.apply([resume])
+        var resumed = StatusInputs(config: config, projection: projection, intents: [old], now: resume.at)
+        resumed.history = failures
+        let state = resumed.state(config.plans[0])
+        #expect(!state.schedulePaused)
+        #expect(state.failures == HaltPolicy.threshold)
+        #expect(state.obligation.phase == .idle)
+        #expect(state.plan.scheduleStart == resume.at)
+        #expect(History.Event.fromApp([pause, resume], held: [:]).isEmpty)
+    }
+
     @Test func retryAndPauseOverrideCalendar() {
-        var plan = Plan(id: "p", repo: Repo(uri: "/r"), paths: ["/source"], schedule: Schedule(kind: .daily))
+        let plan = Plan(id: "p", repo: Repo(uri: "/r"), paths: ["/source"], schedule: Schedule(kind: .daily))
         let now = Date(timeIntervalSince1970: 1000)
         let claim = History.Intent(id: 5, at: now, planID: plan.id, repoKey: plan.repo.ident,
                                    type: "scheduled", payload: #"{"slot":1000}"#)
@@ -54,7 +154,7 @@ struct CoreTests {
         #expect(Status.overview(inputs, scheduler: .on).plans.first?.nextRun == retry)
         inputs.now = retry
         #expect(inputs.state(plan).nextAction == .pending)
-        plan.enabled = false
+        inputs.scheduling[plan.id] = .paused
         #expect(inputs.state(plan).nextAction == .paused)
         #expect(inputs.state(plan).tone == .paused)
     }
@@ -160,7 +260,9 @@ struct CoreTests {
         manual.intentID = 5
         var projection = History.Projection()
         func state() -> Scheduler.Obligation {
-            var inputs = StatusInputs(config: Config(), projection: projection, intents: [claim])
+            var config = Config()
+            config.plans = [plan]
+            var inputs = StatusInputs(config: config, projection: projection, intents: [claim])
             inputs.history = [manual]
             return inputs.state(plan).obligation
         }
@@ -175,7 +277,7 @@ struct CoreTests {
         #expect(state().phase == .satisfied)
         projection.apply([fact(150, "observation", #"{"count":0}"#)])
         #expect(state().phase == .satisfied)
-        #expect(projection.observations[plan.id]?.newest == nil)
+        #expect(projection.observations[plan.repo.ident]?[plan.id]?.newest == nil)
     }
     @Test func protocolIsIndependentOfDisplayText() throws {
         let message = "Accès refusé · /Users/test\n\t文件"
@@ -234,7 +336,7 @@ struct CoreTests {
         let now = Date()
         let old = now.addingTimeInterval(-86400 * 30)
         let request = History.Intent(id: 1, at: old, planID: p.id, repoKey: p.repo.ident, type: "scheduled", payload: #"{"slot":100}"#)
-        #expect(p.enabled && p.schedule.isValid)
+        #expect(p.schedule.isValid)
         #expect(p.schedule.next(after: now) == nil)
         #expect(Scheduler.promptDue(p, asked: [], now: now) == nil)
         #expect(Scheduler.obligation(p, intents: [request], history: []).phase == .idle)

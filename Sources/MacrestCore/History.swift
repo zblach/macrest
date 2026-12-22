@@ -45,15 +45,19 @@ public enum History {
         /// like input: known types only, attempts only of the kinds the app runs, and a retention answer only for the
         /// preview that is waiting on that plan now (no answering a stale or made-up preview).
         public static func fromApp(_ events: [Event], held: [String: RetentionPreview] = RetentionGuard.held()) -> [Event] {
-            events.filter { e in
+            var waiting = held
+            return events.filter { e in
                 guard appTypes.contains(e.type) else { return false }
                 let d = History.dict(e.payload)
                 switch e.type {
                 case "attempt_started", "attempt_finished":
                     return appAttemptKinds.contains(d["kind"] as? String ?? "backup")
                 case "retention_decision":
-                    guard let plan = e.planID, let waiting = held[plan] else { return false }
-                    return (d["preview"] as? NSNumber)?.int64Value == waiting.id
+                    guard let plan = e.planID, let preview = waiting[plan],
+                          (d["preview"] as? NSNumber)?.int64Value == preview.id,
+                          RetentionGuard.Decision(rawValue: d["decision"] as? String ?? "") != nil else { return false }
+                    waiting[plan] = nil
+                    return true
                 default:
                     return true
                 }
@@ -321,7 +325,7 @@ public enum History {
     /// Records an operation: a start event while it runs, a finish event (with its log) when it ends. Nothing is
     /// ever overwritten; the run as shown is computed from the two.
     @discardableResult
-    public static func append(_ r: OperationRecord, log: String? = nil, intent: Int64? = nil) -> Bool {
+    public static func append(_ r: OperationRecord, log: String? = nil, intent: Int64? = nil, scheduleCursor: Int64? = nil) -> Bool {
         if r.status == .running {
             var p: [String: Any] = ["id": r.id.uuidString, "kind": r.kind.rawValue, "title": r.title,
                                     "start": r.start.timeIntervalSince1970]
@@ -329,7 +333,9 @@ public enum History {
             if let r = r.restic { p["restic"] = r }
             if let pid = r.pid { p["pid"] = Int(pid) }
             p["app_version"] = BuildInfo.version; p["commit"] = BuildInfo.commit
-            return append(events: [Event(at: r.start, planID: r.planID, repoKey: r.repoID, type: "attempt_started", payload: json(p))])
+            let start = Event(at: r.start, planID: r.planID, repoKey: r.repoID, type: "attempt_started", payload: json(p))
+            if let scheduleCursor { return startScheduled(start, after: scheduleCursor) }
+            return append(events: [start])
         } else {
             var p: [String: Any] = ["id": r.id.uuidString, "kind": r.kind.rawValue, "title": r.title,
                                     "start": r.start.timeIntervalSince1970, "status": r.status.rawValue, "message": r.message]
@@ -442,7 +448,7 @@ public enum History {
         defer { sqlite3_close(db) }
         let payload = projection ? "json_remove(payload,'$.log','$.text')" : "payload"
         var sql = "SELECT id, at, plan_id, repo_key, type, \(payload) FROM events WHERE id > ?1 AND at >= ?2"
-        if projection { sql += " AND type IN ('identity','attempt_started','attempt_finished','snapshot_saved','log_chunk','observation','retry_requested','cleanup','retention_preview','retention_decision','retention_applied','privacy','prompt_asked','prompt_answer','availability','scheduler')" }
+        if projection { sql += " AND type IN ('identity','plan_paused','plan_resumed','attempt_started','attempt_finished','snapshot_saved','log_chunk','observation','retry_requested','cleanup','retention_preview','retention_decision','retention_applied','privacy','prompt_asked','prompt_answer','availability','scheduler')" }
         let aliases = Aliases(db), plans = planID.map { aliases.keys(.plan, $0) } ?? []
         if type != nil { sql += " AND type = ?3" }
         if planID != nil { sql += " AND plan_id IN (\(marks(plans, from: 5)))" }
@@ -457,12 +463,16 @@ public enum History {
         sqlite3_bind_int64(st, 4, Int64(limit))
         bind(st, plans, from: 5)
         var out: [Event] = []
-        while sqlite3_step(st) == SQLITE_ROW {
+        var result = sqlite3_step(st)
+        while result == SQLITE_ROW {
             var e = aliases.read(Event(at: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)), planID: text(st, 2),
                                        repoKey: text(st, 3) ?? "", type: text(st, 4) ?? "", payload: text(st, 5) ?? "{}"))
             e.id = sqlite3_column_int64(st, 0)
             out.append(e)
+            result = sqlite3_step(st)
         }
+        // An incomplete page can omit the user's latest pause.
+        guard result == SQLITE_DONE else { available = false; return [] }
         return out
     }
 
@@ -501,6 +511,56 @@ public enum History {
         projection().runs(limit: limit)
     }
 
+    enum ScheduleControl: Equatable {
+        case paused, resumed(Date)
+    }
+
+    /// The user can pause while a worker probes a halted destination. Commit the
+    /// start only if the scheduling decision is still current, even after a quick resume.
+    private static func startScheduled(_ start: Event, after cursor: Int64) -> Bool {
+        guard !readOnly, let db = open(write: true) else { return false }
+        defer { sqlite3_close(db) }
+        let sql = """
+        INSERT INTO events (at, plan_id, repo_key, type, payload)
+        SELECT ?1, ?2, ?3, 'attempt_started', ?4
+        WHERE NOT EXISTS (SELECT 1 FROM events WHERE plan_id = ?2 AND id > ?5
+                          AND type IN ('plan_paused','plan_resumed'))
+        """
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(st) }
+        sqlite3_bind_double(st, 1, start.at.timeIntervalSince1970)
+        bind(st, 2, start.planID); bind(st, 3, start.repoKey)
+        bind(st, 4, Scrubber.current.scrubJSON(start.payload))
+        sqlite3_bind_int64(st, 5, cursor)
+        guard sqlite3_step(st) == SQLITE_DONE, sqlite3_changes(db) == 1 else { return false }
+        notifyReaders()
+        return true
+    }
+
+    /// One conditional insert keeps overlapping commands idempotent. Only a real
+    /// transition to resumed starts a new schedule generation.
+    public static func setPaused(_ paused: Bool, for plan: Plan) -> Bool {
+        guard !readOnly, let db = open(write: true) else { return false }
+        defer { sqlite3_close(db) }
+        let sql = """
+        INSERT INTO events (at, plan_id, repo_key, type, payload)
+        SELECT ?1, ?2, '', ?3, '{}'
+        WHERE COALESCE((SELECT type FROM events WHERE plan_id = ?2
+                        AND type IN ('plan_paused','plan_resumed') ORDER BY id DESC LIMIT 1), ?4) != ?3
+        """
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(st) }
+        sqlite3_bind_double(st, 1, Date().timeIntervalSince1970)
+        bind(st, 2, plan.id)
+        bind(st, 3, paused ? "plan_paused" : "plan_resumed")
+        bind(st, 4, plan.legacyPaused ? "plan_paused" : "plan_resumed")
+        guard sqlite3_step(st) == SQLITE_DONE else { return false }
+        if sqlite3_changes(db) > 0 { notifyReaders() }
+        return true
+    }
+
     /// Only active starts need liveness checks. Never cache log bodies or an inferred interruption.
     struct Projection {
         var path = AppPaths.history.path
@@ -511,18 +571,40 @@ public enum History {
         var starts = [String: Event]()
         var saved = [String: Event]()
         var chunks = [String: Event]()
-        var observations = [String: SnapshotObservation]()
+        var observations = [String: [String: SnapshotObservation]]()
         var reservations = [Int64: Date]()
         var grants = Privacy.Grants()
         var scheduler: Event?
+        var scheduling = [String: ScheduleControl]()
+        func paused(_ plan: Plan) -> Bool {
+            scheduling[plan.id].map { $0 == .paused } ?? plan.legacyPaused
+        }
         var availability = [String: [String: Event]]()
         var asked = [String: Set<Date>]()
         var answers = [String: [Date: PreStartPrompt.Answer]]()
-        var previews = [String: [String: Event]]()
+        struct Review {
+            let preview: RetentionPreview
+            var decision: RetentionGuard.Decision?
+            var waiting: RetentionPreview? { decision == nil ? preview : nil }
+        }
+        var reviews = [String: [String: Review]]()
         var applied = [String: [String: Int64]]()
-        var decisions = [String: Event]()
         func cleanup(for plan: Plan) -> [CleanupEvent] { openCleanup[plan.id]?[plan.repo.ident] ?? [] }
-        var holds = [String: RetentionPreview]()
+        func holds(in config: Config) -> [String: RetentionPreview] {
+            var result = [String: RetentionPreview]()
+            for plan in config.plans { result[plan.id] = reviews[plan.id]?[plan.repo.ident]?.waiting }
+            return result
+        }
+
+        func observations(in config: Config) -> [String: SnapshotObservation] {
+            var result = [String: SnapshotObservation]()
+            for plan in config.plans { result[plan.id] = observations[plan.repo.ident]?[plan.id] }
+            for repo in config.repositories {
+                let key = Status.repoObservationKey(repo)
+                result[key] = observations[repo.ident]?[key]
+            }
+            return result
+        }
         fileprivate var openCleanup = [String: [String: [CleanupEvent]]]()
 
         func pending(in config: Config) -> [CleanupState.Pending] {
@@ -535,6 +617,11 @@ public enum History {
                 let fields = dict(event.payload)
                 switch event.type {
                 case "scheduler": scheduler = event
+                case "plan_paused", "plan_resumed":
+                    guard let id = event.planID else { continue }
+                    scheduling[id] = event.type == "plan_paused" ? .paused : .resumed(event.at)
+                    asked[id] = nil
+                    answers[id] = nil
                 case "privacy": grants.apply(fields)
                 case "availability":
                     if let id = event.planID { availability[id, default: [:]][event.repoKey] = event }
@@ -553,21 +640,21 @@ public enum History {
                             CleanupEvent(planID: id, repoKey: event.repoKey, at: event.at, kind: kind, reason: fields["reason"] as? String ?? ""))
                     }
                 case "retention_preview":
-                    guard let id = event.planID else { continue }
-                    previews[id, default: [:]][event.repoKey] = event
-                    holds[id] = History.preview(event)
+                    guard let preview = History.preview(event) else { continue }
+                    reviews[preview.planID, default: [:]][event.repoKey] = Review(preview: preview)
                 case "retention_decision":
-                    guard let id = event.planID else { continue }
-                    decisions[id] = event
-                    if let preview = fields["preview"] as? NSNumber, holds[id]?.id == preview.int64Value { holds[id] = nil }
+                    // Older answers have no repository key. The preview event ID is unique.
+                    guard let id = event.planID, let preview = fields["preview"] as? NSNumber,
+                          let decision = RetentionGuard.Decision(rawValue: fields["decision"] as? String ?? ""),
+                          let repo = reviews[id]?.first(where: { $0.value.waiting?.id == preview.int64Value })?.key else { continue }
+                    reviews[id]?[repo]?.decision = decision
                 case "retention_applied":
                     guard let id = event.planID else { continue }
                     applied[id, default: [:]][event.repoKey] = event.id
-                    previews[id]?[event.repoKey] = nil
-                    if holds[id]?.repoKey == event.repoKey { holds[id] = nil }
+                    reviews[id]?[event.repoKey] = nil
                 case "retry_requested":
                     if let id = fields["intent"] as? NSNumber { reservations[id.int64Value] = event.at }
-                case "observation": History.observe(event, fields, in: &observations)
+                case "observation": History.observe(event, fields, in: &observations[event.repoKey, default: [:]])
                 case "snapshot_saved":
                     if let id = fields["id"] as? String, starts[id] != nil { saved[id] = event }
                 case "log_chunk":
@@ -724,7 +811,7 @@ public enum History {
             .first { ($0["id"] as? String) == id.uuidString && $0["log"] != nil }.flatMap { $0["log"] as? String }
     }
 
-    public static func latestObservations() -> [String: SnapshotObservation] { projection().observations }
+    public static func latestObservations() -> [String: SnapshotObservation] { projection().observations(in: ConfigStore.load()) }
 
     private static func observe(_ e: Event, _ p: [String: Any], in out: inout [String: SnapshotObservation]) {
         guard let plan = e.planID else { return }

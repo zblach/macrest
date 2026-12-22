@@ -155,6 +155,7 @@ public struct StatusInputs {
     }
     public var volumes = MountedVolumes(roots: [:])
     fileprivate var requests: [String: [History.Intent]] = [:]
+    var scheduling = [String: History.ScheduleControl]()
     fileprivate var reservations: [Int64: Date] = [:]
     public func state(_ plan: Plan) -> PlanState { PlanState(plan, self) }
     public func canVerify(_ repo: Repo) -> Bool { !cleaning.contains(repo.key) && !repo.hasHooks }
@@ -173,9 +174,10 @@ public struct StatusInputs {
     }
 
     init(config: Config, projection: History.Projection, intents: [History.Intent], now: Date = Date()) {
-        self.init(config: config, history: projection.runs(limit: .max), observations: projection.observations,
+        self.init(config: config, history: projection.runs(limit: .max), observations: projection.observations(in: config),
                   intents: intents, historyAvailable: History.available, now: now)
         reservations = projection.reservations
+        scheduling = projection.scheduling
     }
     public var observations: [String: SnapshotObservation]
     public var cleanup: [String: CleanupState.Pending]
@@ -202,7 +204,8 @@ public struct StatusInputs {
 /// One destination-scoped projection. Execution, maintenance and protection
 /// remain independent even when a surface can show only one health label.
 public struct PlanState {
-    private let plan: Plan
+    let plan: Plan
+    public let schedulePaused: Bool
     private let now: Date
     public let lastAttempt: OperationRecord?
     public let lastSuccess: OperationRecord?
@@ -220,6 +223,10 @@ public struct PlanState {
     let verifiedThrough: Date?
 
     init(_ plan: Plan, _ i: StatusInputs) {
+        var plan = plan
+        let control = i.scheduling[plan.id]
+        schedulePaused = control.map { $0 == .paused } ?? plan.legacyPaused
+        if case .resumed(let at) = control { plan.scheduleStart = max(plan.scheduleStart ?? .distantPast, at) }
         self.plan = plan
         now = i.now
         let runs = i.backups[plan.id, default: []].filter { $0.repoID == plan.repo.ident }
@@ -244,7 +251,7 @@ public struct PlanState {
         coveredSlot = requests.compactMap(\.slot).max()
         let observation = i.observations[plan.id].flatMap { $0.repoKey == plan.repo.ident ? $0 : nil }
         verifiedThrough = observation?.coveredThrough
-        var owed = Scheduler.replay(plan, intents: requests, runs: runs, observation: observation)
+        var owed = schedulePaused ? Scheduler.Obligation(phase: .idle) : Scheduler.replay(plan, intents: requests, runs: runs, observation: observation)
         if let id = owed.intentID, let retry = owed.retryAt, let reserved = i.reservations[id] {
             owed.retryAt = max(retry, reserved.addingTimeInterval(Scheduler.retryInterval))
         }
@@ -274,9 +281,9 @@ public struct PlanState {
     public var canStart: Bool { !running && !plan.repo.hasHooks }
     public var canStop: Bool { execution?.stopping == false }
     public var canClean: Bool { maintenance != nil && !cleaning && !plan.repo.hasHooks }
-    public var scheduleLabel: String { plan.enabled ? plan.schedule.summary : CopyText.get("health.paused", "Paused") }
+    public var scheduleLabel: String { !schedulePaused ? plan.schedule.summary : CopyText.get("health.paused", "Paused") }
     public var activeRun: RunStatus? { canStop ? execution : nil }
-    public var paused: Bool { !plan.enabled && !running }
+    public var paused: Bool { schedulePaused && !running }
     public var tone: Tone { paused ? .paused : health.tone }
     public var symbol: String { paused ? Tone.paused.symbol : health.symbol }
     public var text: String { paused ? CopyText.get("health.paused", "Paused") : health.text(now: now) }
@@ -303,13 +310,13 @@ public struct PlanState {
     }
 
     public var waitingFor: String? {
-        guard plan.enabled, !running, plan.schedule.kind == .connected || obligation.dueSince != nil else { return nil }
+        guard !schedulePaused, !running, plan.schedule.kind == .connected || obligation.dueSince != nil else { return nil }
         return missingVolume
     }
 
     /// Only a successful listing can establish presence or absence.
     public var freshness: Freshness? {
-        guard plan.enabled else { return nil }
+        guard !schedulePaused else { return nil }
         guard protection.state != .unchecked && protection.state != .unavailable else { return nil }
         if !plan.monitorsAge {
             return protection.latestSnapshot.map { .fresh(snapshot: $0, deadline: .distantFuture) }
@@ -346,7 +353,7 @@ public struct PlanState {
                 // Failed after success: the snapshot is there, but cleanup or something else didn't finish.
                 let (summary, said) = last.parts
                 var warnings = last.cleanupWarning.map { $0 ? [] : said } ?? said.filter { w in !RunMessage.cleanupNotes.contains { w.hasPrefix($0) } }
-                if plan.enabled && plan.monitorsAge && fresh == nil { warnings.append(CopyText.get("health.unverified", "Snapshot unverified · open Snapshots to check")) }
+                if !schedulePaused && plan.monitorsAge && fresh == nil { warnings.append(CopyText.get("health.unverified", "Snapshot unverified · open Snapshots to check")) }
                 if let h = hold { return .okWithWarnings(when, summary, [h.text] + warnings) }
                 if let p = maintenance {
                     if p.confirmed { return .okWithWarnings(when, summary, [CopyText.get("health.cleanupQueued", "Cleanup queued")] + warnings) }
@@ -462,7 +469,7 @@ public enum Status {
                 case .needsFolders(let f): return Privacy.folderHint(f)
                 }
             }()
-            return PlanSummary(id: p.id, name: p.displayTitle, repository: p.repositoryID, enabled: p.enabled,
+            return PlanSummary(id: p.id, name: p.displayTitle, repository: p.repositoryID, enabled: !state.schedulePaused,
                              tone: state.tone, symbol: state.symbol, text: state.text, schedule: p.schedule.summary,
                              nextRun: state.nextAction.date, snapshots: snapshotSummary(p, i),
                              phase: live?.progress.map(ProgressText.headline),
@@ -521,11 +528,8 @@ public enum StatusStore {
         let config = ConfigStore.load()
         var inputs = StatusInputs(config: config, projection: projection, intents: History.intents(), now: now)
         let cleanup = Dictionary(projection.pending(in: config).map { ($0.planID, $0) }, uniquingKeysWith: { a, _ in a })
-        let holds = projection.holds.filter { id, preview in
-            config.plans.contains { $0.id == id && $0.repo.ident == preview.repoKey }
-        }
         inputs.cleanup = cleanup
-        inputs.holds = holds
+        inputs.holds = projection.holds(in: config)
         inputs.refreshLive()
         inputs.hosts = HostIdentity.current().all
         inputs.grants = projection.grants

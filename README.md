@@ -22,6 +22,9 @@ where you set them up, check on them, browse snapshots and restore. Inspired by
   appears in System Settings › General › Login Items; switch it off there and macrest shows that scheduling is off.
   Missed slots collapse into one outstanding backup per destination. A successful manual backup also clears it.
   **Manual** leaves automatic runs off. You can still set a reminder based on snapshot age.
+- **Pause Schedule** stops future scheduled backups and automatic cleanup retries for that backup.
+  Work already running can finish. **Back Up Now** still works and leaves the schedule paused.
+  Choose **Resume Schedule** in the toolbar or sidebar menu to start scheduling again.
 - **When connected** watches for source and destination drives mounting under `/Volumes`.
   Drives already available when the agent starts count as connected. The default minimum interval is 24 hours.
   Save existing sources and destinations with

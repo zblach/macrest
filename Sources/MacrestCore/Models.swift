@@ -169,7 +169,8 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
     public var retention: Retention
     /// Keep every snapshot for now, whatever the rules say ("Keep all and pause retention").
     public var retentionPaused = false
-    public var enabled: Bool
+    /// Older configurations may predate pause events. Keep their opt-out until explicitly resumed.
+    public internal(set) var legacyPaused = false
     /// Extra tags put on new snapshots. When set, existing snapshots carrying all of them count towards
     /// freshness too, which is how a plan adopts backups made before macrest.
     public var extraTags: [String]
@@ -184,11 +185,11 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
 
     public init(id: String = "", name: String? = nil, repo: Repo = Repo(), paths: [String] = [], excludes: [String] = [], excludeFiles: [String] = [],
                 schedule: Schedule = Schedule(kind: .daily), retention: Retention = Retention(),
-                enabled: Bool = true, extraTags: [String] = [],
+                extraTags: [String] = [],
                 expectedWithinHours: Double? = nil, excludeCaches: Bool = true, oneFileSystem: Bool = false, askFirst: Bool = false) {
         self.id = id; self.name = name ?? id; self.repo = repo; self.repositoryID = repo.uri.isEmpty && repo.id.isEmpty ? "" : repo.ref
         self.paths = paths; self.excludes = excludes; self.excludeFiles = excludeFiles
-        self.schedule = schedule; self.retention = retention; self.enabled = enabled
+        self.schedule = schedule; self.retention = retention
         self.extraTags = extraTags; self.expectedWithinHours = expectedWithinHours
         self.excludeCaches = excludeCaches; self.oneFileSystem = oneFileSystem; self.askFirst = askFirst
     }
@@ -219,7 +220,7 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         schedule = try c.decodeIfPresent(Schedule.self, forKey: .schedule) ?? Schedule(kind: .daily)
         retention = try c.decodeIfPresent(Retention.self, forKey: .retention) ?? Retention()
         retentionPaused = try c.decodeIfPresent(Bool.self, forKey: .retentionPaused) ?? false
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        legacyPaused = try c.decodeIfPresent(Bool.self, forKey: .enabled) == false
         extraTags = try c.decodeIfPresent([String].self, forKey: .extraTags) ?? []
         expectedWithinHours = try c.decodeIfPresent(Double.self, forKey: .expectedWithinHours)
         excludeCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeCaches) ?? true
@@ -255,7 +256,8 @@ public struct Plan: Codable, Identifiable, Equatable, Hashable {
         if !presetDisabled.isEmpty { try c.encode(presetDisabled, forKey: .presetDisabled) }
         try c.encode(schedule, forKey: .schedule); try c.encode(retention, forKey: .retention)
         if retentionPaused { try c.encode(true, forKey: .retentionPaused) }
-        try c.encode(enabled, forKey: .enabled); try c.encode(extraTags, forKey: .extraTags)
+        if legacyPaused { try c.encode(false, forKey: .enabled) }
+        try c.encode(extraTags, forKey: .extraTags)
         try c.encodeIfPresent(expectedWithinHours, forKey: .expectedWithinHours)
         try c.encode(excludeCaches, forKey: .excludeCaches); try c.encode(oneFileSystem, forKey: .oneFileSystem)
         try c.encode(askFirst, forKey: .askFirst)

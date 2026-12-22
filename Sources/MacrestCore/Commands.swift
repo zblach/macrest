@@ -171,7 +171,7 @@ public struct Commands: Sendable {
         }
         let isNew = i == nil
         if isNew { plan.scheduleStart = Date() }
-        if let i, config.plans[i].schedule != plan.schedule || config.plans[i].enabled != plan.enabled || config.plans[i].repositoryID != plan.repositoryID {
+        if let i, config.plans[i].schedule != plan.schedule || config.plans[i].repositoryID != plan.repositoryID {
             plan.scheduleStart = Date()
         }
         if let i = i {
@@ -206,7 +206,9 @@ public struct Commands: Sendable {
     /// The answer to a held removal. Confirm removes the snapshots that were listed (macrest-run starts cleanup when it
     /// records it); keep pauses the plan's retention.
     public func decideRetention(_ p: RetentionPreview, _ d: RetentionGuard.Decision, in config: inout Config) {
-        if d == .keep, let i = config.plans.firstIndex(where: { $0.id == p.planID }) {
+        guard let i = config.plans.firstIndex(where: { $0.id == p.planID && $0.repo.ident == p.repoKey }),
+              RetentionGuard.held(planID: p.planID)?.id == p.id else { return }
+        if d == .keep {
             config.plans[i].retentionPaused = true
             ConfigStore.save(config)
         }

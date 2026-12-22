@@ -134,9 +134,14 @@ public final class BackupRunner {
             return nil
         }
         let projection = History.projection()
+        if intentID != nil && !History.available { lock = nil; return nil }
         let inputs = StatusInputs(config: config, projection: projection, intents: History.intents(planID: planID))
         let state = plan.map { inputs.state($0) }
-        if let intentID, state?.obligation.intentID != intentID { lock = nil; return nil }
+        if let intentID, state?.obligation.intentID != intentID {
+            quietSkip = "scheduled request is no longer active"
+            lock = nil
+            return nil
+        }
         let priorFailures = state?.failures ?? 0
         if priorFailures >= HaltPolicy.threshold, !manual, let plan = plan,
            let problem = await haltProbe(plan, config: config) {
@@ -151,7 +156,13 @@ public final class BackupRunner {
         rec.pid = getpid()
         rec.intentID = intent
         rec.restic = Restic.describe(override: config.resticPath)
-        guard intent != nil, History.append(rec, intent: intent) else {
+        let cursor = intentID == nil ? nil : projection.cursor
+        guard intent != nil, History.append(rec, intent: intent, scheduleCursor: cursor) else {
+            if cursor != nil, History.projection().scheduling[planID] != projection.scheduling[planID], History.available {
+                quietSkip = "schedule changed before backup started"
+                lock = nil
+                return nil
+            }
             rec.status = .couldntStart
             rec.message = CopyText.get("history.startFailed", "Cannot record backup in history")
             rec.end = Date()
@@ -167,7 +178,7 @@ public final class BackupRunner {
 
         // A run that outlasts its own schedule period means the next scheduled run gets skipped
         // (one run per plan at a time). Say so once, rather than failing silently.
-        if let plan = plan, plan.enabled, let period = plan.schedule.periodSeconds {
+        if let plan = plan, state?.schedulePaused == false, let period = plan.schedule.periodSeconds {
             overrunTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(period * 1_000_000_000))
                 guard let self = self, !self.finished, !Task.isCancelled else { return }

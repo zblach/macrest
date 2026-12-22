@@ -11,13 +11,36 @@ public struct ResticError: LocalizedError {
 
 public struct ResticResult { public let status: Int32; public let stderr: String }
 
-public final class ResticJob {
-    /// Stop the entire subprocess group, allowing restic time to release its lock.
-    var spawned: SpawnedProcess?
-    public private(set) var cancelled = false
+public final class ResticJob: Sendable {
+    private struct State {
+        var cancelled = false
+        var process: SpawnedProcess?
+        var wake: (@Sendable () -> Void)?
+    }
+    private let state = Locked(State())
+    public var cancelled: Bool { state.with { $0.cancelled } }
     public init() {}
-    var onCancel: (() -> Void)?
-    public func cancel() { cancelled = true; onCancel?(); spawned?.stop() }
+
+    // Stop may arrive before the waiter registers or while the child is starting.
+    func onCancel(_ wake: (@Sendable () -> Void)?) {
+        if state.with({ $0.wake = wake; return $0.cancelled }) { wake?() }
+    }
+
+    func track(_ process: SpawnedProcess?) {
+        if state.with({ $0.process = process; return $0.cancelled }) { process?.stop() }
+    }
+
+    func stopProcess() { state.with { $0.process }?.stop() }
+
+    public func cancel() {
+        let previous = state.with { current in
+            defer { current.cancelled = true }
+            return current
+        }
+        guard !previous.cancelled else { return }
+        previous.wake?()
+        previous.process?.stop()
+    }
 }
 
 /// All access goes through `with`, under the lock, so it is safe to share across threads.
@@ -265,8 +288,8 @@ public struct Restic {
             // process so any privacy prompt (a restore into ~/Downloads, say) names macrest-run, not the app.
             let env = try ResticBroker.request(repo: repo, stored: stored, base: base)
             let sp = try SpawnedProcess.launch(broker.path, ["restic"] + args, env: env, newProcessGroup: true)  // runner adds flags
-            job?.spawned = sp
-            if job?.cancelled == true { sp.terminate() }
+            job?.track(sp)
+            defer { job?.track(nil) }
             return await Self.collect(stdout: sp.stdout, stderr: sp.stderr, onStderr: onStderr, onStdout: onStdout) { await sp.wait() }
         }
         let env: [String: String]
@@ -280,8 +303,8 @@ public struct Restic {
         // Its own process group, so Stop reaches restic's children too (ssh for sftp, rclone); not disclaimed, so any
         // privacy prompt still belongs to macrest-run, which started it.
         let sp = try SpawnedProcess.launch(binary.path, repo.flags + args, env: env, disclaimResponsibility: false, newProcessGroup: true)
-        job?.spawned = sp
-        if job?.cancelled == true { sp.stop() }
+        job?.track(sp)
+        defer { job?.track(nil) }
         return await Self.collect(stdout: sp.stdout, stderr: sp.stderr, onStderr: onStderr, onStdout: onStdout) { await sp.wait() }
     }
 
@@ -312,7 +335,7 @@ public struct Restic {
     @discardableResult
     func collect(_ args: [String], repo: Repo, stored: StoredSecrets? = nil, job: ResticJob? = nil) async throws -> String {
         let buf = Locked<[String]>([])
-        let r = try await run(args, repo: repo, stored: stored, job: job) { line in buf.with { $0.append(line) } }
+        let r = try await run(args, repo: repo, stored: stored, job: job, onStdout: { line in buf.with { $0.append(line) } })
         if job?.cancelled == true { throw CancellationError() }
         guard r.status == 0 else { throw Self.fail(r, args.first ?? "") }
         return buf.with { $0.joined(separator: "\n") }
@@ -323,7 +346,7 @@ public struct Restic {
             let probe = job ?? ResticJob()
             let deadline = Task {
                 try await Task.sleep(for: .seconds(30))
-                probe.spawned?.stop()
+                probe.stopProcess()
             }
             defer { deadline.cancel() }
             let r = try await run(["cat", "config"], repo: repo, stored: stored, job: probe)

@@ -9,6 +9,8 @@ an independent projection. The display may prioritize one row without changing a
 
 | Scope | Transition | Evidence |
 |---|---|---|
+| Plan | Active → paused → active | Only an explicit pause or resume changes scheduling. |
+| Plan and destination | Healthy → failing → halted → healthy | Three failures halt regular attempts. A success clears the failures. |
 | Schedule generation, plan and destination | Idle → outstanding | First due slot. Later missed slots coalesce. |
 | Same obligation | Outstanding → satisfied | Saved snapshot for the request, successful covering backup or a qualifying observed snapshot. Later outages cannot reopen it. |
 | Same obligation | Outstanding → dismissed | Explicit skip or cancellation of that request. An unrelated manual cancellation leaves it outstanding. |
@@ -16,6 +18,12 @@ an independent projection. The display may prioritize one row without changing a
 | Same attempt | Started or copying → failed, cancelled or interrupted | Only before save. A subsequent holder of the plan lock cannot revive this attempt. Terminal outcomes are absorbing. |
 | Plan and destination | Unknown, missing, fresh or overdue | Last successful listing and time. Record listing failures separately. |
 | Maintenance | Pending → running → done, retry, suspended or awaiting approval | Incomplete copies suspend deletion. A later complete backup permits review again. |
+
+The latest `plan_paused` or `plan_resumed` event wins in event ID order. With no event,
+older plans with `enabled: false` stay paused and all others start active. Resume sets
+a new scheduling baseline without clearing failure history. A scheduled worker checks
+for intervening changes when it records its start. A manual backup can succeed while
+paused without resuming the schedule. Pausing leaves work already underway alone.
 
 Retry deadlines and live phases describe work in progress. Neither is proof that
 a backup exists. A partial snapshot counts as saved with a warning. Only a complete
@@ -280,7 +288,7 @@ unloaded: a crashed app cannot leave you stuck suspended. A suspended tick is a 
 - Expiry is passive (the next tick sees it has passed); the UI shows a countdown from a one-shot deadline timer.
 - While suspended the delay does not alarm: plans show gray "Suspended until Tue 09:00", and the menu bar says so.
 - On resume the unsatisfied intent simply gets an attempt at *now*. That is the whole of "catch-up".
-- This differs from a plan's own `enabled` flag (permanent configuration, shown "Paused").
+- A plan's own pause persists until the user resumes it.
 - Metered or Low Data networks are a precondition, not a suspension: a per-plan "skip on expensive or constrained networks"
   setting, checked in the preamble, produces `cancelled` with reason `metered_network`, no manual step.
 

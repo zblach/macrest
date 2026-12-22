@@ -286,6 +286,16 @@ final class AppState: ObservableObject {
         ProcessInfo.processInfo.environment["MACREST_HOME"].flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    func setPaused(_ paused: Bool, for plan: Plan) {
+        Task {
+            do {
+                let code = try await commands.runRunner([paused ? "pause" : "resume", plan.id], env: [:]) { _ in }
+                if code != 0 { alert = "Could not change the schedule for “\(plan.name)”." }
+            } catch { alert = error.localizedDescription }
+            reloadHistory()
+        }
+    }
+
     func backupNow(_ plan: Plan, confirmed: Bool = false) {
         guard !plan.repo.hasHooks else { alert = Repo.reviewMessage; return }
         if let missing = plan.missingVolume { alert = "Connect " + missing + " to start this backup."; return }

@@ -304,7 +304,6 @@ struct PlanEditor: View {
                     }) {
             Section {
                 TextField("Name", text: $plan.name, prompt: Text("e.g. Documents"))
-                Toggle("Enabled", isOn: $plan.enabled)
                 if let p = nameProblem { Text(p).font(.caption).foregroundStyle(.red) }
             }
             Section("What to back up") {

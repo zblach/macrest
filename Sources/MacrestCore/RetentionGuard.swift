@@ -53,7 +53,7 @@ public enum RetentionGuard {
     /// The preview waiting for a decision, if any: the latest one, unless it was decided or retention has run since.
     public static func held(planID: String) -> RetentionPreview? { held()[planID] }
     public static func held() -> [String: RetentionPreview] {
-        History.projection().holds
+        History.projection().holds(in: ConfigStore.load())
     }
 
     // MARK: acting
@@ -67,24 +67,17 @@ public enum RetentionGuard {
         let projection = History.projection()
         guard History.available else { throw ResticError(message: "History unavailable. Cleanup skipped.") }
         let applied = projection.applied[plan.id]?[repo.ident]
-        let preview = projection.previews[plan.id]?[repo.ident]
-        let decision = projection.decisions[plan.id]
+        let review = projection.reviews[plan.id]?[repo.ident]
         let ids = Set(remove.map(\.id))
-        var approved = Set<String>()
-        var waiting: RetentionPreview?
-        if let preview, let previous = History.preview(preview) {
-            if let decision, History.confirmedPreview(decision) == preview.id {
-                approved = Set(previous.remove.map(\.id))
-            } else if preview.id > (decision?.id ?? 0) {
-                waiting = previous
-            }
-        }
+        let approved = review?.decision == .confirm ? Set(review?.preview.remove.map(\.id) ?? []) : []
+        let waiting = review?.waiting
         let regrouped = !plan.legacyNames.isEmpty && applied == nil
         let reason: RetentionPreview.Reason? = waiting != nil ? .changed : hold(removing: ids, total: total, regrouped: regrouped, approved: approved)
         if let reason, !ids.isEmpty {
             if let waiting, Set(waiting.remove.map(\.id)) == ids { return .held(waiting, new: false) }
             History.recordPreview(planID: plan.id, repoKey: repo.ident, reason: reason, remove: remove, total: total)
-            guard let p = held(planID: plan.id), Set(p.remove.map(\.id)) == ids else { throw ResticError(message: "Could not record the retention preview") }
+            guard let p = History.projection().reviews[plan.id]?[repo.ident]?.waiting,
+                  Set(p.remove.map(\.id)) == ids else { throw ResticError(message: "Could not record the retention preview") }
             return .held(p, new: true)
         }
         if !remove.isEmpty { reclaim(); try await restic.forget(snapshots: remove.map(\.id), repo: repo, job: job) }
@@ -131,17 +124,17 @@ extension History {
     /// Confirmed removals become pending cleanup; returns the repositories to clean up.
     public static func queueConfirmed(_ events: [Event], config: Config, recording: Bool = false) -> [String] {
         var batch = recording ? events : []
-        let previews = projection().previews
+        let reviews = projection().reviews
         var repos: [String] = []
         for e in events where e.type == "retention_decision" && confirmedPreview(e) != nil {
             guard let plan = config.plans.first(where: { $0.id == e.planID }),
-                  let preview = previews[plan.id]?[plan.repo.ident],
-                  preview.id == confirmedPreview(e) else { continue }
+                  let review = reviews[plan.id]?[plan.repo.ident],
+                  review.preview.id == confirmedPreview(e),
+                  recording ? review.decision == nil : review.decision == .confirm else { continue }
             batch.append(Event(at: Date(), planID: plan.id, repoKey: plan.repo.ident, type: "cleanup",
                                payload: json(["kind": "confirmed", "reason": "removal confirmed"])))
             if !repos.contains(plan.repositoryID) { repos.append(plan.repositoryID) }
         }
-        append(events: batch)
-        return repos
+        return append(events: batch) ? repos : []
     }
 }

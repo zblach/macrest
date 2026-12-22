@@ -40,6 +40,7 @@ struct ContentView: View {
                         .tag(Selection.plan(p.id))
                         .contextMenu {
                             Button("Edit…") { editing = p }
+                            ScheduleButton(plan: p)
                             if state.canClean { Button("Clean Up Now") { app.cleanUpNow(p.repo) } }
                             Divider()
                             Button("Delete Backup…", role: .destructive) { deletingPlan = p }
@@ -232,6 +233,19 @@ struct Banner: View {
     }
 }
 
+private struct ScheduleButton: View {
+    @EnvironmentObject var app: AppState
+    let plan: Plan
+
+    var body: some View {
+        let paused = app.state(plan).schedulePaused
+        Button(paused ? "Resume Schedule" : "Pause Schedule", systemImage: paused ? "play.circle" : "pause.circle") {
+            app.setPaused(!paused, for: plan)
+        }
+        .help(paused ? "Resume scheduled backups" : "Pause scheduled backups. Back Up Now remains available.")
+    }
+}
+
 struct PlanView: View {
     @EnvironmentObject var app: AppState
     let plan: Plan
@@ -277,6 +291,7 @@ struct PlanView: View {
                     Button("Back Up Now", systemImage: "play.fill") { app.backupNow(plan) }
                         .disabled(!app.state(plan).canStart).help("Back up now")
                 }
+                ScheduleButton(plan: plan)
                 Button("Verify Destination", systemImage: "checkmark.shield") { app.runCheck(plan) }
                     .disabled(!app.inputs.canVerify(plan.repo))
                     .help("Verify the integrity of the entire destination, including all backups")
@@ -688,7 +703,7 @@ struct StatusCard: View {
         let rel = RelativeDateTimeFormatter()
         let state = app.state(plan)
         if state.paused {
-            return (state.text, "Not scheduled. Back up manually, or enable the plan.", state.symbol, state.tone.color)
+            return (state.text, "Use Back Up Now or resume the schedule.", state.symbol, state.tone.color)
         }
         switch state.health {
         case .waiting(let name):

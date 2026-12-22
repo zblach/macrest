@@ -2,10 +2,10 @@
 
 ## Resume here
 
-The verified changes are in the **uncommitted working tree** over `a20af6c`. Start with
-`git status --short`. Review untracked Swift files and `Resources/en.lproj/` alongside
-the diff. Preserve unrelated edits. The older `docs/HANDOFF.md` contains private data.
-Keep it out of public commits and review the audit notes separately.
+The state-machine work is in `1d5f6fc`. Start with `git status --short` and review
+the working changes to schedule control, destination replay, retention and cancellation. Preserve
+unrelated edits. The older `docs/HANDOFF.md` contains private data and is already
+in Git history. Resolve that before publishing. Git also tracks an old `macrest.app/`.
 
 **The release DMG predates the state-machine work.** The latest source passed the
 Tart build and tests. No new DMG was requested for the final passes.
@@ -36,6 +36,11 @@ current tree before acting.
   Keep targeted log, statistics and export reads. Intents still use a separate table.
 - [x] Use typed phases and runner messages, stable warning identifiers, localized
   progress and English fallback strings. Preserve unknown diagnostics on replay.
+- [x] Preserve listings and pending retention reviews separately per destination.
+  Ignore stale answers and handle Stop arriving as a lock waiter registers.
+- [x] Use append-only pause and resume events independently of automatic halts.
+  The toolbar, sidebar menu and CLI use the same commands. Legacy disabled plans
+  remain paused by default. Resume starts a new schedule without resetting failures.
 
 ## Verification
 
@@ -45,29 +50,32 @@ Use the `macrest-xcode` VM, a read-only checkout share, a fresh writable copy
 inside the VM and disposable `HOME` and `MACREST_HOME` directories. Avoid real
 credentials, repositories and the installed app.
 
-- [x] Final tree passed `swift test` with 35 tests and a temporary mounted APFS
+- [x] Working tree passed `swift test` with 38 tests and a temporary mounted APFS
   fixture supplied through `MACREST_TEST_MOUNT`, plus `swift run selfcheck` with
-  346 checks. `swift build --product macrest`, English strings lint and
-  `git diff --check` passed.
-- [x] Earlier Tart smoke tests confirmed one scheduled request on mount, a check
-  worker completion reaching the event follower, and a signed app bundle launching
-  with demo data. Repeat these after the final query changes. Launch the bundled
-  app for UI testing. The bare debug executable aborted without a bundle.
+  351 checks. The debug bundle passed strict signature verification with ad-hoc
+  signing. English strings lint and `git diff --check` passed.
+- [x] In Tart, a paused plan stayed paused after a manual restic backup. Concurrent
+  pause commands wrote one event. The agent skipped a connected drive while paused
+  and started one backup on explicit resume. The config stayed unchanged after ID
+  migration. The bundle launched and stayed open during CLI changes.
+- [x] On `1d5f6fc`, mounting APFS triggered one scheduled attempt, the event
+  follower saw a successful check and the demo bundle launched. Malformed config
+  returned 78. Repair, pause and resume worked. Three partial restic backups
+  followed by a complete one left all four snapshots intact pending review.
+- [x] With the replay changes, killing a check worker produced one interrupted
+  finish. Regression tests cover incremental and cold replay after destination
+  changes, stale review answers and cancellation during lock registration.
 
 ## Next checklist, in order
 
-- [ ] Repeat the agent and bundled-demo smoke tests on the final checkout. Compare
+- [ ] Exercise the toolbar and sidebar pause controls visually. Compare
   sidebar, overview, menu, toast and CLI during retry, pause, drive rotation,
   cleanup cancellation and worker death. Verify a shared destination refreshes
   only its own snapshot browser.
-- [ ] Exercise repeated partial backups and recovery with a disposable real restic
-  repository. Check that a complete backup clears the warning and allows retention
-  review. Test a missing or malformed config followed by repair.
-- [ ] Compare incremental and cold replay across destination changes, stale
-  retention answers, identity migration and restarts. Check for unnecessary
-  per-render or per-plan reads before adding more caching.
+- [ ] Compare incremental and cold replay across identity migration and restarts.
+  Check for unnecessary per-render or per-plan reads before adding more caching.
 - [ ] Review remaining audit items, especially runner credential boundaries,
-  concurrent config writes and lock probing. The state work did not close the
+  and lock probing. Routine pause and resume no longer write config. The state work did not close the
   entire security audit.
 - [ ] Finish localization of remaining view copy and test a second locale,
   long strings and plural forms. English is the only shipped catalog.

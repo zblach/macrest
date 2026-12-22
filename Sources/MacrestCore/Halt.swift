@@ -134,6 +134,7 @@ public final class RepoWriteLock {
     /// `planName` is what a waiting plan is told; the lock itself is on the location.
     public static func acquire(_ repo: Repo, planName: String, timeout: TimeInterval = 3 * 3600, job: ResticJob? = nil,
                                waiting: (String) -> Void = { _ in }) async throws -> RepoWriteLock {
+        if job?.cancelled == true || Task.isCancelled { throw CancellationError() }
         let (lockPath, holderPath) = paths(repo)
         let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { throw PreflightError("Cannot open the repository's write lock") }
@@ -147,8 +148,8 @@ public final class RepoWriteLock {
             let (events, completion) = AsyncStream<Bool>.makeStream()
             let timer = DispatchWorkItem { completion.finish() }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
-            job?.onCancel = { completion.finish() }
-            defer { timer.cancel(); job?.onCancel = nil }
+            job?.onCancel { completion.finish() }
+            defer { timer.cancel(); job?.onCancel(nil) }
             DispatchQueue.global(qos: .utility).async {
                 let acquired = flock(fd, LOCK_EX) == 0
                 if case .terminated = completion.yield(acquired) { close(fd) }

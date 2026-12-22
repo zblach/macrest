@@ -35,6 +35,8 @@ Each line (schema 1):
 | `log_chunk` | part of a running attempt's log | `attempt`, `seq`, `phase` (stable identifier in new events), `text` |
 | `observation` | result of listing the destination | `count`, optional `newest`, or `unavailable: true` on failure |
 | `retry_requested` | the scheduler reserved a retry | `intent` |
+| `plan_paused` | the user paused this plan's schedule | `{}` |
+| `plan_resumed` | the user resumed scheduling from this event's time | `{}` |
 | `run_stats` | a backup's totals | `total_files`, `total_bytes`, `data_added`, `duration` |
 | `churn_mark` | legacy FSEvents position | volume ids and event ids |
 | `cleanup` | retention after a backup | `kind` (`pending`, `confirmed`, `failed`, `done`, `incomplete`), optional `reason` |
@@ -90,6 +92,8 @@ macrest-run status --json   # one JSON document (schema 1), ISO 8601 dates
 
 ## Others
 
-- `macrest-run pause <plan>` / `resume <plan>`: stop or restart a plan's scheduled runs (the app's Enabled switch).
+- `macrest-run pause <plan>` and `macrest-run resume <plan>` change the schedule through the event log.
+  Repeating the same command leaves the schedule unchanged. Use a plan UUID to select one rotation member.
+  The `enabled` field in status reports user intent, even during a manual run or an automatic halt.
 - `macrest-run run <plan>`: back up now.
 - `macrest-run --version`: version, build and commit.

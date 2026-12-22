@@ -117,7 +117,8 @@ extension Config {
             member.id = previous?.id ?? StableID.new()
             member.legacyNames = previous?.legacyNames ?? []
             member.rotationID = group
-            if let previous, previous.enabled == draft.enabled, previous.schedule == draft.schedule {
+            member.legacyPaused = previous?.legacyPaused ?? false
+            if let previous, previous.schedule == draft.schedule {
                 member.scheduleStart = previous.scheduleStart
             } else { member.scheduleStart = now }
             if let previous, previous.id != draft.id {

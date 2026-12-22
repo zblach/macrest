@@ -124,16 +124,16 @@ func launchSelf(_ a: [String]) {
 func tick() { Scheduler.tick(runner: "") { _, a in launchSelf(a) } }
 if args.count >= 2, args[1] == "agent" { Agent().run() }
 if args.count >= 2, args[1] == "tick" { tick(); exit(0) }
-if args.count >= 3, ["pause", "resume"].contains(args[1]) {  // macrest-run pause|resume <plan>: the same switch as the app's
-    var config = ConfigStore.load()
-    guard !config.loadFailed, let id = config.plan(matching: args[2])?.id,
-          let i = config.plans.firstIndex(where: { $0.id == id }) else {
+if args.count >= 3, ["pause", "resume"].contains(args[1]) {
+    let config = ConfigStore.load()
+    guard !config.loadFailed, let plan = config.plan(matching: args[2]) else {
         FileHandle.standardError.write(Data("no plan \(args[2])\n".utf8)); exit(2)
     }
-    if config.plans[i].enabled != (args[1] == "resume") { config.plans[i].scheduleStart = Date() }
-    config.plans[i].enabled = args[1] == "resume"
-    ConfigStore.save(config)
-    print("\(config.plans[i].name): scheduled runs \(args[1] == "resume" ? "on" : "paused")")
+    guard StableID.isValid(plan.id), History.setPaused(args[1] == "pause", for: plan) else {
+        FileHandle.standardError.write(Data("Could not record schedule change for \(plan.name)\n".utf8))
+        exit(1)
+    }
+    print("\(plan.name): scheduled runs \(args[1] == "resume" ? "on" : "paused")")
     exit(0)
 }
 if args.count >= 3, args[1] == "cleanup" {  // the repository's cleanup agent: macrest-run cleanup <repository> [--now]
@@ -209,7 +209,7 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
             toast.finish(success: warnings.isEmpty, title: warnings.isEmpty ? "Backup complete" : "Backed up, with a heads-up",
                          detail: "“\(rec.title)” · " + summary + (warnings.isEmpty ? "" : "\n" + warnings.joined(separator: " · ")))
             if runner.transition == .resumed {
-                Notifier.post("Backups resumed: \(rec.title)", "The backup ran successfully again; scheduled runs are back to normal.")
+                Notifier.post("Backup recovered: \(rec.title)", "The backup succeeded after repeated failures.")
             }
             linger = 6
         case .failed where runner.quiet, .couldntStart where runner.quiet:  // still halted: the halt notification said so
@@ -219,7 +219,7 @@ final class RunnerDelegate: NSObject, NSApplicationDelegate {
             toast.finish(success: false, title: what, detail: firstLine)
             if runner.transition == .halted {
                 Notifier.post("Backups halted: \(rec.title)",
-                              "\(HaltPolicy.threshold) runs in a row failed or couldn’t start (\(firstLine)). macrest keeps checking and resumes on its own.")
+                              "\(HaltPolicy.threshold) runs in a row failed or couldn’t start (\(firstLine)). macrest checks again when scheduling is active.")
             } else if rec.accessIssue != nil {
                 // Once per cause: a scheduled run never prompts; it says what to grant, and doesn't repeat itself.
                 let previous = History.load().filter { $0.planID == rec.planID && $0.id != rec.id }.first

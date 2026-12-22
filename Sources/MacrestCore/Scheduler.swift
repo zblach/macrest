@@ -31,7 +31,7 @@ public enum Scheduler {
     /// PlanState already has the destination's backups in reverse chronological order.
     static func replay(_ plan: Plan, intents: [History.Intent], runs: [OperationRecord],
                        observation: SnapshotObservation?) -> Obligation {
-        guard plan.enabled, plan.schedule.kind != .manual else { return Obligation(phase: .idle) }
+        guard plan.schedule.kind != .manual else { return Obligation(phase: .idle) }
         let slots = intents.filter {
             $0.at >= (plan.scheduleStart ?? .distantPast) &&
             $0.planID == plan.id && $0.repoKey == plan.repo.ident && ($0.type == "scheduled" || $0.type == "skipped")
@@ -87,7 +87,7 @@ public enum Scheduler {
     /// The slot whose pre-start question is due now (askFirst plans, `PreStartPrompt.lead` before the slot), unless it
     /// was asked already.
     public static func promptDue(_ plan: Plan, asked: Set<Date>, now: Date, calendar: Calendar = .current) -> Date? {
-        guard plan.enabled, plan.schedule.isCalendar, plan.askFirst, plan.schedule.isValid,
+        guard plan.schedule.isCalendar, plan.askFirst, plan.schedule.isValid,
               let n = plan.schedule.next(after: now, calendar: calendar), n.timeIntervalSince(now) <= PreStartPrompt.lead,
               !asked.contains(n) else { return nil }
         return n
@@ -100,7 +100,7 @@ public enum Scheduler {
     /// slot early (and covers it); Postpone holds the slot for `PreStartPrompt.postponeBy`; Skip records it skipped.
     public static func decide(_ plan: Plan, covered: Date?, lastAttempt: Date?, now: Date,
                               answers: [Date: PreStartPrompt.Answer] = [:], calendar: Calendar = .current) -> Decision {
-        guard plan.enabled, plan.schedule.isCalendar, plan.schedule.isValid else { return Decision() }
+        guard plan.schedule.isCalendar, plan.schedule.isValid else { return Decision() }
         let baseline = [covered, lastAttempt, plan.scheduleStart].compactMap { $0 }.max()
         let since = max(baseline ?? now.addingTimeInterval(-freshStart), now.addingTimeInterval(-lookback))
         let due = slots(plan.schedule, after: since, through: now, calendar: calendar)
@@ -212,10 +212,13 @@ public enum Scheduler {
         let config = ConfigStore.load()
         guard !config.loadFailed else { return nil }
         let projection = History.projection()
+        guard History.available else { return nil }
         var inputs = StatusInputs(config: config, projection: projection, intents: History.intents(), now: now)
         inputs.volumes = volumes
-        for plan in config.plans where plan.enabled && !plan.repo.hasHooks && plan.schedule.kind != .manual && plan.schedule.isValid {
+        for plan in config.plans where !plan.repo.hasHooks && plan.schedule.kind != .manual && plan.schedule.isValid {
             let state = inputs.state(plan)
+            guard !state.schedulePaused else { continue }
+            let plan = state.plan
             let available = state.missingVolume == nil
             let lastSuccess = state.lastSuccess.map { $0.end ?? $0.start }
             var connectedAt: Date?
@@ -283,7 +286,7 @@ public enum Scheduler {
         for p in projection.pending(in: config) {
             let next = CleanupState.nextAttempt(p)
             if next > now { arm(next); continue }
-            if let plan = config.plans.first(where: { $0.id == p.planID && !$0.repo.hasHooks }), volumes.resolve(plan.repo.uri, id: plan.repo.volumeID) != nil, repos.insert(plan.repositoryID).inserted {
+            if let plan = config.plans.first(where: { $0.id == p.planID && !$0.repo.hasHooks && !projection.paused($0) }), volumes.resolve(plan.repo.uri, id: plan.repo.volumeID) != nil, repos.insert(plan.repositoryID).inserted {
                 if !active.contains(plan.repo.key) { start(runner, ["cleanup", plan.repositoryID]) }
                 arm(now.addingTimeInterval(retryInterval))
             }
